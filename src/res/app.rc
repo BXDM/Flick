@@ -1,4 +1,21 @@
 #include <windows.h>
+#include "resource.h"
+
+IDI_APP ICON "app.ico"
+
+// Phosphor Icons v2.1.1 (MIT) - icons/LICENSE-phosphor.txt
+IDR_SVG_HAND_PALM_FILL  RCDATA "icons/hand-palm-fill.svg"
+IDR_SVG_HAND_PALM_LINE  RCDATA "icons/hand-palm.svg"
+IDR_SVG_HAND_GRAB_FILL  RCDATA "icons/hand-grabbing-fill.svg"
+IDR_SVG_HAND_GRAB_LINE  RCDATA "icons/hand-grabbing.svg"
+IDR_SVG_HAND_POINT_FILL RCDATA "icons/hand-pointing-fill.svg"
+IDR_SVG_HAND_POINT_LINE RCDATA "icons/hand-pointing.svg"
+IDR_SVG_CARET_LEFT      RCDATA "icons/caret-left.svg"
+IDR_SVG_CARET_RIGHT     RCDATA "icons/caret-right.svg"
+IDR_SVG_ROTATE_CW       RCDATA "icons/arrow-clockwise.svg"
+IDR_SVG_ROTATE_CCW      RCDATA "icons/arrow-counter-clockwise.svg"
+IDR_SVG_FIT             RCDATA "icons/frame-corners.svg"
+IDR_SVG_INFO            RCDATA "icons/info.svg"
 
 1 RT_MANIFEST "app.manifest"
 

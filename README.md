@@ -33,6 +33,10 @@ uv tool install cmake && uv tool install ninja
 | `src/renderer.*` | D3D11 → DXGI 合成交换链（预乘 alpha）→ DirectComposition → D2D 设备上下文 |
 | `src/folder.*` | 同目录图片枚举，资源管理器同款自然排序（StrCmpLogicalW） |
 | `src/app.*` | 窗口、交互、解码调度、绘制 |
+| `src/svgicon.*` | Phosphor SVG 图标渲染（工具条、手形光标），Direct2D SVG，任意 DPI 矢量 |
+| `src/register.*` | `--register` / `--unregister`：文件关联（只写 HKCU） |
+| `src/res/icons/` | Phosphor Icons 2.1.1 原始 SVG（MIT） |
+| `tools/icon_tool.cpp` | 开发工具：生成 `src/res/app.ico`、出图标预览图（仅 Windows） |
 
 速度策略：
 
@@ -59,7 +63,8 @@ uv tool install cmake && uv tool install ninja
 | 拖动 | 平移（图比屏幕大时） |
 | Ctrl+R / Ctrl+Shift+R / [ ] | 顺时针 / 逆时针旋转（只改显示，不写文件） |
 | 点背景 / Esc / Ctrl+W | 关闭 |
-| B | 背景半透明 ↔ 不透明 |
+| B | 透明图（PNG/GIF/SVG）：整窗背景 透明（默认）→ 灰底 → 白底 → 棋盘格；普通图：背景半透明 ↔ 不透明 |
+| 回车 / F11 | 全屏无边框 ↔ 带标题栏的普通窗口 |
 | Ctrl+O / 拖入文件 | 打开 |
 
 鼠标一动就显示左上角信息（文件名、序号、尺寸、缩放比）和底部工具条（上一张、左转、适应/1:1、右转、下一张），
@@ -95,9 +100,12 @@ PNG 透明图、核显/独显/远程桌面（WARP 回退）。
 
 - 无色彩管理（ICC 配置文件不生效，广色域屏上照片会偏艳）。
 - 超过 GPU 最大纹理尺寸（通常 16384）的图按上限缩小显示，暂不分块。
-- GIF 只显示第一帧。
+- GIF 动画按帧时长循环播放；单张动图的帧最多占 512 MB 内存，超长的只播前面部分。
+- SVG 用 Direct2D 栅格化后显示（长边 1024–4096 像素），只支持 Direct2D 的 SVG 子集，滤镜等高级特性可能画不全；
+  放大到很大倍数时不再是矢量清晰度。
 - HEIC/AVIF/WebP/JXL 依赖系统是否装了对应的 Windows 编解码扩展。
-- 不注册文件关联，需要手动"打开方式"。
+- 文件关联需运行一次 `Flick.exe --register`（只写当前用户注册表）；
+  Win10 不允许程序自己设为默认，最后要在"设置 → 默认应用"里选 Flick。`--unregister` 撤销。
 
 ## 来源与许可
 

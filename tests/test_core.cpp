@@ -62,8 +62,11 @@ static void testZoomStops() {
     v.zoomAt(0.1f, {500, 500});  // 跨过适应档，停在 fit
     CHECK(near(v.scale(), 0.25f));
     CHECK(v.isFit());
-    v.zoomAt(0.5f, {500, 500});  // 不能小于 fit
-    CHECK(near(v.scale(), 0.25f));
+    v.zoomAt(0.5f, {500, 500});  // 可以比 fit 更小
+    CHECK(near(v.scale(), 0.125f));
+    CHECK(!v.isFit());
+    v.zoomAt(0.01f, {500, 500});  // 但不小于 fit 的 10%
+    CHECK(near(v.scale(), 0.025f));
     v.setScale(1000.0f, {0, 0});
     CHECK(near(v.scale(), View::kMaxScale));
 }
@@ -74,17 +77,20 @@ static void testPanClamp() {
     v.setScale(1.0f, {500, 500});
     v.panBy(1e6f, 1e6f);
     RectF r = v.displayRect();
-    CHECK(near(r.left, 0) && near(r.top, 0));  // 不能拖出空边
+    CHECK(near(r.left, 750) && near(r.top, 750));  // 可以拖出空边，但至少留 1/4 视口在屏幕上
     v.panBy(-1e7f, -1e7f);
     r = v.displayRect();
-    CHECK(near(r.right, 1000) && near(r.bottom, 1000));
+    CHECK(near(r.right, 250) && near(r.bottom, 250));
 
-    // 窄的方向居中、不可拖
+    // 比视口小的方向也能拖（Picasa 手感），至少留 1/4 图在视口里
     v.reset({4000, 500}, {1000, 1000});
     v.setScale(1.0f, {500, 500});
     v.panBy(0, 300);
     r = v.displayRect();
-    CHECK(near((r.top + r.bottom) / 2, 500));
+    CHECK(near((r.top + r.bottom) / 2, 800));
+    v.panBy(0, 1e6f);
+    r = v.displayRect();
+    CHECK(near(r.top, 1000 - 125));
 }
 
 static void testRotationMapping() {

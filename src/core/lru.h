@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <functional>
 #include <list>
+#include <memory>
 #include <unordered_map>
 #include <utility>
 
@@ -19,7 +20,7 @@ public:
         auto it = map_.find(key);
         if (it == map_.end()) return nullptr;
         order_.splice(order_.begin(), order_, it->second);
-        return &it->second->value;
+        return std::addressof(it->second->value);  // V 可能重载 operator&（如 WRL ComPtr 会清空自身）
     }
 
     bool contains(const K& key) const { return map_.count(key) != 0; }

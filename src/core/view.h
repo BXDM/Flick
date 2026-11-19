@@ -58,7 +58,7 @@ public:
         if (r.w <= 0 || r.h <= 0 || viewport_.w <= 0 || viewport_.h <= 0) return 1.0f;
         return std::min({viewport_.w / r.w, viewport_.h / r.h, 1.0f});
     }
-    float minScale() const { return fitScale(); }
+    float minScale() const { return fitScale() * 0.1f; }  // 可以缩到比"适应窗口"更小（最小为它的 10%）
 
     void toFit() {
         fit_ = true;
@@ -77,6 +77,19 @@ public:
         scale_ = s;
         fit_ = std::fabs(scale_ - fitScale()) < 1e-6f;
         if (fit_) center_ = {viewport_.w / 2, viewport_.h / 2};
+        clamp();
+    }
+
+    // 动画中间帧用：夹在上下限内，但不判定/吸附"适应"状态（最后一帧再用 setScale 精确落点）。
+    void setScaleFree(float s, PointF anchor) {
+        s = std::clamp(s, minScale(), kMaxScale);
+        if (scale_ > 0) {
+            float k = s / scale_;
+            center_.x = anchor.x - (anchor.x - center_.x) * k;
+            center_.y = anchor.y - (anchor.y - center_.y) * k;
+        }
+        scale_ = s;
+        fit_ = false;
         clamp();
     }
 
@@ -130,12 +143,13 @@ public:
     PointF center() const { return center_; }
 
 private:
-    // 图像比视口小的方向上居中；比视口大的方向上不允许露出空边。
+    // 可以自由拖动（拖出去露出后面的桌面，Picasa 手感），但每个方向上至少留 1/4 在视口里，不会整张拖丢。
     void clamp() {
         SizeF r = rotated();
         float dw = r.w * scale_, dh = r.h * scale_;
-        center_.x = dw <= viewport_.w ? viewport_.w / 2 : std::clamp(center_.x, viewport_.w - dw / 2, dw / 2);
-        center_.y = dh <= viewport_.h ? viewport_.h / 2 : std::clamp(center_.y, viewport_.h - dh / 2, dh / 2);
+        float ox = 0.25f * std::min(dw, viewport_.w), oy = 0.25f * std::min(dh, viewport_.h);
+        center_.x = std::clamp(center_.x, ox - dw / 2, viewport_.w + dw / 2 - ox);
+        center_.y = std::clamp(center_.y, oy - dh / 2, viewport_.h + dh / 2 - oy);
     }
 
     SizeF image_{}, viewport_{};

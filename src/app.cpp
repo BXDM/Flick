@@ -3,11 +3,19 @@
 #include <shellapi.h>
 #include <shobjidl.h>
 #include <windowsx.h>
+#include <dwmapi.h>
 
+#include <d2d1effects.h>
+
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
+#include <vector>
 #include <thread>
 
+#include "res/resource.h"
+#include "svgicon.h"
 #include "trace.h"
 
 namespace kt {
@@ -15,8 +23,12 @@ namespace {
 
 constexpr UINT WM_APP_DECODED = WM_APP + 1;
 constexpr UINT WM_APP_FOLDER = WM_APP + 2;
-constexpr UINT_PTR kTimerChrome = 1;
-constexpr UINT kChromeMs = 2000;
+constexpr UINT WM_APP_THUMB = WM_APP + 3;
+constexpr UINT_PTR kTimerIdle = 1;     // 鼠标停住多久后底部条淡出
+constexpr UINT kIdleMs = 2000;
+constexpr UINT_PTR kTimerTopLeave = 2;  // 鼠标离开顶部后多久顶部一行淡出
+constexpr UINT kTopLeaveMs = 700;
+constexpr UINT_PTR kTimerAnim = 3;  // GIF 动画逐帧
 constexpr int kDecodeThreads = 2;
 const wchar_t kClass[] = L"FlickViewer";
 const wchar_t kAppName[] = L"Flick";
@@ -39,65 +51,15 @@ PointF toPoint(LPARAM lp) { return {float(GET_X_LPARAM(lp)), float(GET_Y_LPARAM(
 D2D1_RECT_F inflate(D2D1_RECT_F r, float d) { return {r.left - d, r.top - d, r.right + d, r.bottom + d}; }
 bool inRect(const D2D1_RECT_F& r, PointF p) { return p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom; }
 
-// ---- 工具条图标：全部用几何路径画，不依赖图标字体 ----
-
-void drawChevron(ID2D1DeviceContext* dc, ID2D1Brush* b, ID2D1StrokeStyle* st, D2D1_POINT_2F c, float a, bool left,
-                 float w) {
-    float dx = left ? a * 0.45f : -a * 0.45f;
-    dc->DrawLine({c.x + dx, c.y - a}, {c.x - dx, c.y}, b, w, st);
-    dc->DrawLine({c.x - dx, c.y}, {c.x + dx, c.y + a}, b, w, st);
-}
-
-// 顺时针旋转箭头；counter=true 时水平镜像成逆时针。
-void drawRotate(ID2D1DeviceContext* dc, ID2D1Brush* b, ID2D1StrokeStyle* st, D2D1_POINT_2F c, float r, bool counter,
-                float w) {
-    ComPtr<ID2D1Factory> f;
-    dc->GetFactory(&f);
-    const float pi = 3.14159265f;
-    float a0 = pi * 0.75f, a1 = a0 + pi * 1.5f;  // 从左下开始顺时针扫 270°
-    auto at = [&](float t) { return D2D1::Point2F(c.x + r * std::cos(t), c.y + r * std::sin(t)); };
-
-    D2D1_MATRIX_3X2_F old;
-    dc->GetTransform(&old);
-    if (counter) dc->SetTransform(D2D1::Matrix3x2F::Scale(-1, 1, c) * old);
-
-    ComPtr<ID2D1PathGeometry> arc;
-    ComPtr<ID2D1GeometrySink> sink;
-    if (SUCCEEDED(f->CreatePathGeometry(&arc)) && SUCCEEDED(arc->Open(&sink))) {
-        sink->BeginFigure(at(a0), D2D1_FIGURE_BEGIN_HOLLOW);
-        sink->AddArc(D2D1::ArcSegment(at(a1), D2D1::SizeF(r, r), 0, D2D1_SWEEP_DIRECTION_CLOCKWISE,
-                                      D2D1_ARC_SIZE_LARGE));
-        sink->EndFigure(D2D1_FIGURE_END_OPEN);
-        sink->Close();
-        dc->DrawGeometry(arc.Get(), b, w, st);
-    }
-    // 箭头：在终点沿顺时针切线方向
-    D2D1_POINT_2F e = at(a1);
-    float tx = -std::sin(a1), ty = std::cos(a1), nx = std::cos(a1), ny = std::sin(a1);
-    float h = r * 0.75f, half = r * 0.5f;
-    ComPtr<ID2D1PathGeometry> head;
-    sink.Reset();
-    if (SUCCEEDED(f->CreatePathGeometry(&head)) && SUCCEEDED(head->Open(&sink))) {
-        sink->BeginFigure({e.x + tx * h, e.y + ty * h}, D2D1_FIGURE_BEGIN_FILLED);
-        sink->AddLine({e.x + nx * half, e.y + ny * half});
-        sink->AddLine({e.x - nx * half, e.y - ny * half});
-        sink->EndFigure(D2D1_FIGURE_END_CLOSED);
-        sink->Close();
-        dc->FillGeometry(head.Get(), b);
-    }
-    dc->SetTransform(old);
-}
-
-// "适应窗口"：四个角括号
-void drawFit(ID2D1DeviceContext* dc, ID2D1Brush* b, ID2D1StrokeStyle* st, D2D1_POINT_2F c, float a, float w) {
-    float l = a * 0.55f;
-    for (int sx : {-1, 1})
-        for (int sy : {-1, 1}) {
-            D2D1_POINT_2F p{c.x + sx * a, c.y + sy * a};
-            dc->DrawLine(p, {p.x - sx * l, p.y}, b, w, st);
-            dc->DrawLine(p, {p.x, p.y - sy * l}, b, w, st);
-        }
-}
+// ---- 工具条图标：Segoe MDL2 Assets（Win10 自带的系统图标字体，和系统应用同款）----
+constexpr wchar_t kGlyphPrev = 0xE76B;    // ChevronLeft
+constexpr wchar_t kGlyphNext = 0xE76C;    // ChevronRight
+constexpr wchar_t kGlyphRotate = 0xE7AD;  // Rotate（顺时针；逆时针用水平镜像）
+constexpr wchar_t kGlyphFit = 0xE9A6;     // FitPage
+// 窗口按钮用 Win10 标题栏自己的 MDL2 字形，和系统标题栏一模一样
+constexpr wchar_t kGlyphCapMin = 0xE921;      // ChromeMinimize
+constexpr wchar_t kGlyphCapRestore = 0xE923;  // ChromeRestore
+constexpr wchar_t kGlyphCapClose = 0xE8BB;    // ChromeClose
 
 }  // namespace
 
@@ -106,8 +68,15 @@ void drawFit(ID2D1DeviceContext* dc, ID2D1Brush* b, ID2D1StrokeStyle* st, D2D1_P
 // ============================================================================
 
 int App::run(HINSTANCE inst, const std::wstring& initialPath) {
+    {  // 上次选的透明图画布底
+        DWORD v = 0, sz = sizeof(v);
+        if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\Flick", L"TransparentBackdrop", RRF_RT_REG_DWORD, nullptr, &v,
+                         &sz) == ERROR_SUCCESS)
+            backdrop_ = int(v % 4);
+    }
     if (!createWindow(inst)) return 1;
     decoder_.start(hwnd_, WM_APP_DECODED, kDecodeThreads);
+    thumbLoader_.start(hwnd_, WM_APP_THUMB, 2);
 
     // 首图预览先排进解码线程，和下面的 D3D/D2D 初始化并行。
     SizeF vp = viewportSize();
@@ -147,6 +116,9 @@ bool App::createWindow(HINSTANCE inst) {
     wc.lpfnWndProc = wndProc;
     wc.hInstance = inst;
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc.hIcon = LoadIconW(inst, MAKEINTRESOURCEW(IDI_APP));
+    wc.hIconSm = static_cast<HICON>(LoadImageW(inst, MAKEINTRESOURCEW(IDI_APP), IMAGE_ICON,
+                                                GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), 0));
     wc.lpszClassName = kClass;
     if (!RegisterClassExW(&wc)) return false;
 
@@ -156,6 +128,10 @@ bool App::createWindow(HINSTANCE inst) {
                             r.right - r.left, r.bottom - r.top, nullptr, nullptr, inst, this);
     if (!hwnd_) return false;
     dpi_ = GetDpiForWindow(hwnd_);
+    // 窗口模式下的标题栏用深色（Win10 1809 起属性号 19，20H1 起 20）
+    BOOL dark = TRUE;
+    if (FAILED(DwmSetWindowAttribute(hwnd_, 20, &dark, sizeof(dark))))
+        DwmSetWindowAttribute(hwnd_, 19, &dark, sizeof(dark));
     DragAcceptFiles(hwnd_, TRUE);
     return true;
 }
@@ -172,13 +148,60 @@ LRESULT CALLBACK App::wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     return self ? self->handle(msg, wp, lp) : DefWindowProcW(hwnd, msg, wp, lp);
 }
 
-SizeF App::viewportSize() const {
+SizeF App::clientSize() const {
     RECT rc;
     GetClientRect(hwnd_, &rc);
     return {float(rc.right - rc.left), float(rc.bottom - rc.top)};
 }
 
+float App::panelWidth() const { return std::round(320 * dpiScale()); }
+
+SizeF App::viewportSize() const { return clientSize(); }
+
+bool App::overPanel(PointF p) const {
+    return infoOpen_ && p.x >= panelRect_.left && p.x < panelRect_.right && p.y >= panelRect_.top &&
+           p.y < panelRect_.bottom;
+}
+
+void App::toggleInfo() {
+    infoOpen_ = !infoOpen_;
+    invalidate();
+}
+
+
 void App::invalidate() { InvalidateRect(hwnd_, nullptr, FALSE); }
+
+// 回车 / F11：全屏无边框（半透明压暗桌面）<-> 带 Win10 标题栏的普通窗口。
+void App::toggleWindowed() {
+    HMONITOR mon = MonitorFromWindow(hwnd_, MONITOR_DEFAULTTONEAREST);
+    windowed_ = !windowed_;
+    if (windowed_) {
+        RECT r = windowRect_;
+        if (IsRectEmpty(&r)) {  // 第一次：工作区中央 70%
+            MONITORINFO mi{};
+            mi.cbSize = sizeof(mi);
+            GetMonitorInfoW(mon, &mi);
+            RECT wa = mi.rcWork;
+            LONG w = (wa.right - wa.left) * 7 / 10, h = (wa.bottom - wa.top) * 7 / 10;
+            r.left = wa.left + (wa.right - wa.left - w) / 2;
+            r.top = wa.top + (wa.bottom - wa.top - h) / 2;
+            r.right = r.left + w;
+            r.bottom = r.top + h;
+        }
+        SetWindowLongPtrW(hwnd_, GWL_STYLE, WS_OVERLAPPEDWINDOW | WS_VISIBLE);
+        SetWindowPos(hwnd_, nullptr, r.left, r.top, r.right - r.left, r.bottom - r.top,
+                     SWP_NOZORDER | SWP_FRAMECHANGED);
+    } else {
+        if (IsZoomed(hwnd_)) ShowWindow(hwnd_, SW_SHOWNORMAL);  // 记住还原后的大小，而不是最大化的
+        GetWindowRect(hwnd_, &windowRect_);
+        RECT m = monitorRect(mon);
+        SetWindowLongPtrW(hwnd_, GWL_STYLE, WS_POPUP | WS_VISIBLE);
+        SetWindowPos(hwnd_, nullptr, m.left, m.top, m.right - m.left, m.bottom - m.top,
+                     SWP_NOZORDER | SWP_FRAMECHANGED);
+    }
+    updateChromeZones();
+    invalidate();
+}
 
 // ============================================================================
 // 文件与导航
@@ -188,6 +211,7 @@ std::wstring App::currentPath() const { return files_.empty() ? std::wstring() :
 
 // 先以"只有这一张"的列表显示首图，同目录枚举放到后台线程，不挡首帧（大目录/网络盘上很明显）。
 void App::openFile(const std::wstring& path) {
+    network_ = isNetworkPath(path);
     files_.setSingle(path);
     goTo(0);
     uint64_t token = ++folderToken_;
@@ -204,7 +228,7 @@ void App::openDialog() {
     ComPtr<IFileOpenDialog> dlg;
     if (SUCCEEDED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dlg)))) {
         COMDLG_FILTERSPEC spec[] = {
-            {L"图片", L"*.jpg;*.jpeg;*.jpe;*.jfif;*.png;*.bmp;*.gif;*.tif;*.tiff;*.webp;*.heic;*.heif;*.avif;*.jxr"},
+            {L"图片", L"*.jpg;*.jpeg;*.jpe;*.jfif;*.png;*.bmp;*.gif;*.tif;*.tiff;*.webp;*.heic;*.heif;*.avif;*.jxr;*.svg"},
             {L"所有文件", L"*.*"}};
         dlg->SetFileTypes(ARRAYSIZE(spec), spec);
         dlg->SetTitle(L"打开图片");
@@ -224,6 +248,7 @@ void App::openDialog() {
 void App::goTo(size_t index) {
     if (files_.empty()) return;
     cur_ = index % files_.size();
+    ensureFilmVisible();
     navStart_ = nowMs();
     SetWindowTextW(hwnd_, (files_.name(cur_) + L" - " + kAppName).c_str());
     syncShown();
@@ -253,8 +278,10 @@ void App::planDecodes() {
 
     auto want = [&](long offset, Level lv) {
         std::wstring p = files_.path(size_t(((long(cur_) + offset) % n + n) % n));
-        if (failed_.count(p) || cache_.contains({p, Level::Full})) return;
-        if (lv == Level::Preview && cache_.contains({p, Level::Preview})) return;
+        auto inf = info_.find(p);
+        bool needAnim = lv == Level::Preview && inf != info_.end() && inf->second->frames > 1 && !anims_.count(p);
+        if (failed_.count(p) || (cache_.contains({p, Level::Full}) && !needAnim)) return;
+        if (lv == Level::Preview && cache_.contains({p, Level::Preview}) && !needAnim) return;
         for (const auto& r : reqs)
             if (r.level == lv && r.path == p) return;
         reqs.push_back({p, lv, pw, ph, fm});
@@ -265,10 +292,30 @@ void App::planDecodes() {
     want(0, Level::Full);
     if (n > 3) want(2 * lastDir_, Level::Preview);
     decoder_.setQueue(std::move(reqs));
+
+    // 网络盘：解码只做前后一两张（占显存），文件字节沿翻页方向多读几张（只占内存），翻到时不用再等网络。
+    std::vector<std::wstring> pre;
+    if (network_) {
+        for (long off : {1L, 2L, 3L, 4L, 5L, -1L}) {
+            long d = off * lastDir_;
+            if (d >= n || -d >= n) continue;
+            std::wstring p = files_.path(size_t(((long(cur_) + d) % n + n) % n));
+            if (!failed_.count(p) && std::find(pre.begin(), pre.end(), p) == pre.end()) pre.push_back(p);
+        }
+    }
+    decoder_.setPrefetch(std::move(pre));
 }
 
 void App::onDecoded(DecodeResult* raw) {
     std::unique_ptr<DecodeResult> r(raw);
+    if (r->infoOnly) {  // 首图显示之后补来的直方图/EXIF
+        if (r->info) {
+            if (info_.size() > 2000) info_.clear();
+            info_[r->path] = r->info;
+            if (infoOpen_ && r->path == shown_.path) invalidate();
+        }
+        return;
+    }
     const wchar_t* lv = r->level == Level::Full ? L"full" : L"preview";
     bool isCurrent = r->path == currentPath();
 
@@ -304,10 +351,37 @@ void App::onDecoded(DecodeResult* raw) {
         }
         return;
     }
-    trace(L"%ls %ux%u decode %.1f ms, upload %.1f ms (%ls), ui %.1f ms  %ls", lv, r->w, r->h, r->ms,
-          r->texture ? r->uploadMs : nowMs() - t0, r->texture ? L"worker" : L"ui", nowMs() - t0, r->path.c_str());
+    trace(L"%ls %ux%u decode %.1f ms (file %ls %.0f ms), upload %.1f ms (%ls), ui %.1f ms  %ls", lv, r->w, r->h,
+          r->ms, r->readHow, r->readMs, r->texture ? r->uploadMs : nowMs() - t0, r->texture ? L"worker" : L"ui",
+          nowMs() - t0, r->path.c_str());
 
     imageSize_[r->path] = {r->imageW, r->imageH};
+    if (r->info) {
+        if (info_.size() > 2000) info_.clear();
+        info_[r->path] = r->info;
+    }
+    if (!r->animTex.empty() || !r->animPixels.empty()) {
+        auto a = std::make_shared<Anim>();
+        a->delays = r->animDelays;
+        size_t n = std::max(r->animTex.size(), r->animPixels.size());
+        for (size_t i = 0; i < n; ++i) {
+            ComPtr<ID2D1Bitmap1> fb;
+            HRESULT fh = i < r->animTex.size()
+                             ? renderer_.wrapTexture(r->animTex[i].Get(), false, &fb)
+                             : renderer_.createBitmap(r->w, r->h, r->stride, r->animPixels[i].get(), false, &fb);
+            if (FAILED(fh)) break;
+            a->frames.push_back(fb);
+        }
+        if (a->frames.size() > 1) {
+            std::wstring cur = currentPath();
+            if (anims_.size() >= 4)  // 只留少数几张，别的回头再解
+                for (auto it = anims_.begin(); it != anims_.end();)
+                    it = it->first == cur ? std::next(it) : anims_.erase(it);
+            anims_[r->path] = a;
+            trace(L"gif %ls: %zu frames", r->path.c_str(), a->frames.size());
+            if (r->path == shown_.path) restartAnim();
+        }
+    }
     std::wstring cur = currentPath();
     cache_.put({r->path, r->level}, bmp, size_t(r->w) * r->h * 4, [&](const CacheKey& k) { return k.path == cur; });
     if (isCurrent) {
@@ -317,6 +391,14 @@ void App::onDecoded(DecodeResult* raw) {
 }
 
 // 把缓存里当前图的最佳位图同步到 shown_；切到新图时重置视图。
+void App::restartAnim() {
+    KillTimer(hwnd_, kTimerAnim);
+    auto it = anims_.find(shown_.path);
+    if (it == anims_.end()) return;
+    it->second->index = 0;
+    SetTimer(hwnd_, kTimerAnim, it->second->delays.empty() ? 100 : it->second->delays[0], nullptr);
+}
+
 void App::syncShown() {
     if (files_.empty()) return;
     std::wstring path = currentPath();
@@ -334,7 +416,18 @@ void App::syncShown() {
     if (shown_.path != path || FAILED(shown_.error)) {
         auto sz = imageSize_[path];
         shown_ = Shown{path, preview, full, S_OK};
+        zooming_ = false;
+        zoomVel_ = 0;
         view_.reset({float(sz.first), float(sz.second)}, viewportSize());
+        restartAnim();
+        if (!openAnimated_) {
+            openAnimated_ = true;
+            startTrans(Trans::Open);
+        } else if (!transPendingPath_.empty() && path == transPendingPath_) {
+            transFrom_ = transPendingRect_;
+            startTrans(Trans::FromThumb);
+        }
+        transPendingPath_.clear();
         if (navStart_ > 0) {
             trace(L"switch to %ls in %.1f ms (%ls)", files_.name(cur_).c_str(), nowMs() - navStart_,
                   full ? L"full" : L"preview");
@@ -351,6 +444,12 @@ void App::recoverDevice() {
     cache_.clear();
     shown_ = Shown{};
     brush_.Reset();
+    for (auto& d : toolbarSvg_) d.Reset();
+    thumbs_.clear();
+    thumbAsked_.clear();
+    anims_.clear();
+    checkerBrush_.Reset();
+    blurFx_.Reset();
     stroke_.Reset();
     decoder_.setDevice(nullptr, 0);
     renderer_.release();
@@ -373,6 +472,16 @@ void App::ensureResources() {
     auto* dc = renderer_.dc();
     if (!brush_) {
         dc->CreateSolidColorBrush(D2D1::ColorF(D2D1::ColorF::White), &brush_);
+        if (SUCCEEDED(dc->CreateEffect(CLSID_D2D1GaussianBlur, &blurFx_))) {
+            blurFx_->SetValue(D2D1_GAUSSIANBLUR_PROP_BORDER_MODE, D2D1_BORDER_MODE_HARD);
+            blurFx_->SetValue(D2D1_GAUSSIANBLUR_PROP_OPTIMIZATION, UINT32(0));  // D2D1_GAUSSIANBLUR_OPTIMIZATION_SPEED（mingw 头文件缺）
+        }
+        ComPtr<ID2D1DeviceContext5> dc5;
+        if (SUCCEEDED(dc->QueryInterface(IID_PPV_ARGS(&dc5)))) {  // Win10 1703+；更老的系统退回 MDL2 字形
+            const int ids[BtnCount] = {IDR_SVG_CARET_LEFT, IDR_SVG_CARET_RIGHT, IDR_SVG_ROTATE_CCW,
+                                       IDR_SVG_FIT,        IDR_SVG_ROTATE_CW,   IDR_SVG_INFO};
+            for (int i = 0; i < BtnCount; ++i) toolbarSvg_[i] = loadSvg(dc5.Get(), resourceText(ids[i]), "#FFFFFF");
+        }
         ComPtr<ID2D1Factory> f;
         dc->GetFactory(&f);
         f->CreateStrokeStyle(D2D1::StrokeStyleProperties(D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND,
@@ -391,6 +500,21 @@ void App::ensureResources() {
     make(14, DWRITE_FONT_WEIGHT_NORMAL, infoFont_);
     make(14, DWRITE_FONT_WEIGHT_SEMI_BOLD, labelFont_);
     make(18, DWRITE_FONT_WEIGHT_NORMAL, messageFont_);
+    make(13, DWRITE_FONT_WEIGHT_NORMAL, panelFont_);
+    make(15, DWRITE_FONT_WEIGHT_SEMI_BOLD, panelTitleFont_);
+    if (panelTitleFont_) {
+        panelTitleFont_->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        DWRITE_TRIMMING trim = {DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0};
+        ComPtr<IDWriteInlineObject> ellipsis;
+        dw->CreateEllipsisTrimmingSign(panelTitleFont_.Get(), &ellipsis);
+        panelTitleFont_->SetTrimming(&trim, ellipsis.Get());
+    }
+    iconFont_.Reset();
+    dw->CreateTextFormat(L"Segoe MDL2 Assets", nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+                         DWRITE_FONT_STRETCH_NORMAL, 16 * k, L"zh-CN", &iconFont_);
+    captionFont_.Reset();
+    dw->CreateTextFormat(L"Segoe MDL2 Assets", nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+                         DWRITE_FONT_STRETCH_NORMAL, 10 * k, L"zh-CN", &captionFont_);
     if (infoFont_) {  // 文件名过长时省略号截断，不换行
         infoFont_->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
         DWRITE_TRIMMING trim = {DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0};
@@ -398,21 +522,23 @@ void App::ensureResources() {
         dw->CreateEllipsisTrimmingSign(infoFont_.Get(), &ellipsis);
         infoFont_->SetTrimming(&trim, ellipsis.Get());
     }
-    for (auto* f : {labelFont_.Get(), messageFont_.Get()}) {
+    for (auto* f : {labelFont_.Get(), messageFont_.Get(), iconFont_.Get(), captionFont_.Get()}) {
         if (!f) continue;
         f->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
         f->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
     }
 }
 
-void App::render() {
-    if (!renderer_.ready()) return;
-    ensureResources();
-    auto* dc = renderer_.dc();
-    renderer_.begin();
-    dc->Clear(D2D1::ColorF(0.03f, 0.03f, 0.03f, opaque_ ? 1.0f : 0.86f));
-
-    bool hasImage = shown_.preview || shown_.full;
+void App::drawScene(ID2D1DeviceContext* dc, bool hasImage) {
+    if (backdrop_ != 0 && hasImage && !FAILED(shown_.error) && shownHasAlpha()) {  // 透明图：整个窗口换成选的背景
+        dc->Clear(D2D1::ColorF(0, 0, 0, 0));
+        SizeF c = clientSize();
+        drawBackdrop(dc, D2D1::RectF(0, 0, c.w, c.h), windowed_ ? 1.0f : transBgAlpha_);
+    } else if (windowed_) {  // 窗口模式：Win10 深色主题的应用背景
+        dc->Clear(D2D1::ColorF(0.125f, 0.125f, 0.125f, 1.0f));
+    } else {
+        dc->Clear(D2D1::ColorF(0.03f, 0.03f, 0.03f, (opaque_ ? 1.0f : 0.86f) * transBgAlpha_));
+    }
     if (FAILED(shown_.error)) {
         wchar_t code[32];
         swprintf(code, 32, L"0x%08lX", static_cast<unsigned long>(shown_.error));
@@ -423,16 +549,170 @@ void App::render() {
     } else if (files_.empty()) {
         drawCenteredMessage(dc, L"把图片拖到这里，或按 Ctrl+O 打开");
     }
-    if (chromeVisible_ && !files_.empty()) drawChrome(dc);
+}
+
+void App::render() {
+    if (!renderer_.ready()) return;
+    ensureResources();
+    stepZoom();
+    auto* dc = renderer_.dc();
+    bool hasImage = shown_.preview || shown_.full;
+    bool fading = stepFade();
+    bool transAnim = transState(transExtra_, transImgAlpha_, transBgAlpha_);
+    bool overlays = !files_.empty() && (bottomAlpha_ > 0 || topAlpha_ > 0 || infoOpen_);
+
+    ComPtr<ID2D1CommandList> scene;
+    if (overlays && blurFx_ && SUCCEEDED(dc->CreateCommandList(&scene))) {
+        dc->SetTarget(scene.Get());
+        dc->BeginDraw();
+        dc->SetTransform(D2D1::Matrix3x2F::Identity());
+        drawScene(dc, hasImage);
+        HRESULT hr = dc->EndDraw();
+        dc->SetTarget(renderer_.target());
+        if (SUCCEEDED(hr) && SUCCEEDED(scene->Close())) {
+            blurFx_->SetInput(0, scene.Get());
+            blurFx_->SetValue(D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION, 28.0f * dpiScale());
+        } else {
+            scene.Reset();
+        }
+    }
+
+    renderer_.begin();
+    if (scene) {
+        dc->Clear(D2D1::ColorF(0, 0, 0, 0));
+        dc->DrawImage(scene.Get());
+    } else {
+        drawScene(dc, hasImage);
+    }
+    if (!files_.empty()) {
+        if (infoOpen_) drawInfoPanel(dc);
+        drawChrome(dc);
+    }
+    if (!toastText_.empty()) {  // 提示：0.15 秒淡入，停 1 秒，0.4 秒淡出
+        float t = float(nowMs() - toastStart_);
+        float a = t < 150 ? t / 150 : t < 1150 ? 1.0f : 1.0f - (t - 1150) / 400;
+        if (a <= 0) {
+            toastText_.clear();
+        } else if (labelFont_) {
+            float k = dpiScale();
+            ComPtr<IDWriteTextLayout> l;
+            if (SUCCEEDED(renderer_.dwrite()->CreateTextLayout(toastText_.c_str(), UINT32(toastText_.size()),
+                                                               labelFont_.Get(), 600 * k, 40 * k, &l))) {
+                l->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+                l->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+                DWRITE_TEXT_METRICS m;
+                l->GetMetrics(&m);
+                float pw = m.width + 32 * k, ph = m.height + 16 * k;
+                float x = std::round((clientSize().w - pw) / 2), y = std::round(56 * k);
+                dc->PushLayer(D2D1::LayerParameters1(D2D1::InfiniteRect(), nullptr, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                                                     D2D1::IdentityMatrix(), a),
+                              nullptr);
+                brush_->SetColor(D2D1::ColorF(0.10f, 0.10f, 0.11f, 0.82f));
+                dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(x, y, x + pw, y + ph), ph / 2, ph / 2),
+                                         brush_.Get());
+                brush_->SetColor(D2D1::ColorF(1, 1, 1, 0.95f));
+                dc->DrawTextLayout({x + 16 * k, y + 8 * k}, l.Get(), brush_.Get());
+                dc->PopLayer();
+            }
+        }
+    }
+    if (blurFx_) blurFx_->SetInput(0, nullptr);
 
     if (!renderer_.endAndPresent()) {
         recoverDevice();
         return;
     }
+    if (zooming_ || fading || transAnim || !toastText_.empty()) invalidate();
+    refreshCursorIfInside();
     if (!firstFrameLogged_ && hasImage) {
         firstFrameLogged_ = true;
         trace(L"FIRST IMAGE FRAME presented at %.1f ms since process start", msSinceProcessStart());
     }
+}
+
+// 毛玻璃底：模糊后的画面 + 半透明深色 + 一圈极淡的亮边（Win10 Acrylic 的做法）。
+void App::drawGlass(ID2D1DeviceContext* dc, D2D1_RECT_F r, float tint, float radius) {
+    ComPtr<ID2D1Image> in;
+    if (blurFx_) blurFx_->GetInput(0, &in);
+    D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(r, radius, radius);
+    if (in) {
+        if (radius > 0) {
+            ComPtr<ID2D1Factory> f;
+            dc->GetFactory(&f);
+            ComPtr<ID2D1RoundedRectangleGeometry> g;
+            f->CreateRoundedRectangleGeometry(rr, &g);
+            dc->PushLayer(D2D1::LayerParameters1(r, g.Get()), nullptr);
+            dc->DrawImage(blurFx_.Get());
+            dc->PopLayer();
+        } else {
+            dc->PushAxisAlignedClip(r, D2D1_ANTIALIAS_MODE_ALIASED);
+            dc->DrawImage(blurFx_.Get());
+            dc->PopAxisAlignedClip();
+        }
+        brush_->SetColor(D2D1::ColorF(0.06f, 0.06f, 0.06f, tint));
+    } else {
+        brush_->SetColor(D2D1::ColorF(0.17f, 0.17f, 0.17f, 0.85f));
+    }
+    dc->FillRoundedRectangle(rr, brush_.Get());
+    brush_->SetColor(D2D1::ColorF(1, 1, 1, 0.10f));
+    float t = std::max(1.0f, std::floor(dpiScale()));
+    dc->DrawRoundedRectangle(
+        D2D1::RoundedRect(D2D1::RectF(r.left + t / 2, r.top + t / 2, r.right - t / 2, r.bottom - t / 2),
+                          std::max(0.0f, radius - t / 2), std::max(0.0f, radius - t / 2)),
+        brush_.Get(), t);
+}
+
+void App::startTrans(Trans t) {
+    trans_ = t;
+    transStart_ = nowMs();
+    invalidate();
+}
+
+bool App::transState(D2D1_MATRIX_3X2_F& extra, float& imgAlpha, float& bgAlpha) {
+    extra = D2D1::Matrix3x2F::Identity();
+    imgAlpha = bgAlpha = 1.0f;
+    if (trans_ == Trans::None) return false;
+    float dur = trans_ == Trans::Close ? 160.0f : trans_ == Trans::Open ? 220.0f : 260.0f;
+    float t = std::clamp(float(nowMs() - transStart_) / dur, 0.0f, 1.0f);
+    float e = 1.0f - std::pow(1.0f - t, 3.0f);  // ease-out cubic：起步快、收尾柔
+    RectF d = view_.displayRect();
+    D2D1_POINT_2F dc{(d.left + d.right) / 2, (d.top + d.bottom) / 2};
+    auto about = [&](float sc, D2D1_POINT_2F to) {  // 以图像中心为原点缩放 sc，再把中心移到 to
+        return D2D1::Matrix3x2F::Translation(-dc.x, -dc.y) * D2D1::Matrix3x2F::Scale(sc, sc) *
+               D2D1::Matrix3x2F::Translation(to.x, to.y);
+    };
+    switch (trans_) {
+        case Trans::Open:
+            extra = about(0.90f + 0.10f * e, dc);
+            imgAlpha = e;
+            // 背景在图出来前就已经压暗显示了，这里只动图像，避免背景先闪一下
+            break;
+        case Trans::Close:
+            extra = about(1.0f - 0.08f * e, dc);
+            imgAlpha = 1.0f - e;
+            bgAlpha = 1.0f - e;
+            break;
+        case Trans::FromThumb: {
+            float dw = std::max(1.0f, d.right - d.left), dh = std::max(1.0f, d.bottom - d.top);
+            float tw = transFrom_.right - transFrom_.left, th = transFrom_.bottom - transFrom_.top;
+            float s0 = std::sqrt((tw * th) / (dw * dh));  // 起点面积和缩略图相当
+            D2D1_POINT_2F c0{(transFrom_.left + transFrom_.right) / 2, (transFrom_.top + transFrom_.bottom) / 2};
+            extra = about(s0 + (1.0f - s0) * e, {c0.x + (dc.x - c0.x) * e, c0.y + (dc.y - c0.y) * e});
+            imgAlpha = 0.35f + 0.65f * e;
+            break;
+        }
+        default: break;
+    }
+    if (t >= 1.0f) {
+        Trans done = trans_;
+        trans_ = Trans::None;
+        if (done == Trans::Close) {
+            closing_ = true;
+            PostMessageW(hwnd_, WM_CLOSE, 0, 0);
+        }
+        return false;
+    }
+    return true;
 }
 
 void App::drawImage(ID2D1DeviceContext* dc) {
@@ -442,6 +722,8 @@ void App::drawImage(ID2D1DeviceContext* dc) {
     ID2D1Bitmap1* bmp = shown_.full.Get();
     if (shown_.preview && (!bmp || float(shown_.preview->GetPixelSize().width) + 0.5f >= img.w * s))
         bmp = shown_.preview.Get();
+    if (auto a = anims_.find(shown_.path); a != anims_.end() && !a->second->frames.empty())
+        bmp = a->second->frames[a->second->index % a->second->frames.size()].Get();  // GIF：当前帧
     float pixelZoom = img.w * s / float(bmp->GetPixelSize().width);
     // 放大到 4 倍以上切最近邻，方便看像素；其余用高质量三次插值。
     auto interp =
@@ -450,10 +732,48 @@ void App::drawImage(ID2D1DeviceContext* dc) {
     PointF c = view_.center();
     dc->SetTransform(D2D1::Matrix3x2F::Translation(-img.w / 2, -img.h / 2) *
                      D2D1::Matrix3x2F::Rotation(90.0f * float(view_.turns())) * D2D1::Matrix3x2F::Scale(s, s) *
-                     D2D1::Matrix3x2F::Translation(c.x, c.y));
+                     D2D1::Matrix3x2F::Translation(c.x, c.y) * transExtra_);
     D2D1_RECT_F dst = D2D1::RectF(0, 0, img.w, img.h);
-    dc->DrawBitmap(bmp, &dst, 1.0f, interp, nullptr, nullptr);
+    dc->DrawBitmap(bmp, &dst, transImgAlpha_, interp, nullptr, nullptr);
     dc->SetTransform(D2D1::Matrix3x2F::Identity());
+}
+
+bool App::shownHasAlpha() const {
+    ID2D1Bitmap1* b = shown_.full ? shown_.full.Get() : shown_.preview.Get();
+    return b && b->GetPixelFormat().alphaMode != D2D1_ALPHA_MODE_IGNORE;
+}
+
+// 透明图的整窗背景：灰底 #808080、白底、或棋盘格（白 #FFFFFF / 浅灰 #CCCCCC，8 像素一格，按屏幕像素对齐，不随缩放变）
+void App::drawBackdrop(ID2D1DeviceContext* dc, D2D1_RECT_F r, float alpha) {
+    if (backdrop_ == 3) {
+        if (!checkerBrush_) {  // 2×2 格的小位图平铺
+            UINT c = UINT(std::round(8 * dpiScale())), n = c * 2;
+            std::vector<uint32_t> px(size_t(n) * n);
+            for (UINT y = 0; y < n; ++y)
+                for (UINT x = 0; x < n; ++x) px[size_t(y) * n + x] = ((x / c + y / c) & 1) ? 0xFFCCCCCCu : 0xFFFFFFFFu;
+            ComPtr<ID2D1Bitmap1> tile;
+            D2D1_BITMAP_PROPERTIES1 bp = D2D1::BitmapProperties1(
+                D2D1_BITMAP_OPTIONS_NONE, D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE));
+            if (SUCCEEDED(dc->CreateBitmap(D2D1::SizeU(n, n), px.data(), n * 4, &bp, &tile)))
+                dc->CreateBitmapBrush(tile.Get(),
+                                      D2D1::BitmapBrushProperties1(D2D1_EXTEND_MODE_WRAP, D2D1_EXTEND_MODE_WRAP,
+                                                                   D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR),
+                                      &checkerBrush_);
+        }
+        if (checkerBrush_) {
+            checkerBrush_->SetOpacity(alpha);
+            dc->FillRectangle(r, checkerBrush_.Get());
+            return;
+        }
+    }
+    brush_->SetColor(backdrop_ == 2 ? D2D1::ColorF(0xFFFFFF, alpha) : D2D1::ColorF(0x808080, alpha));
+    dc->FillRectangle(r, brush_.Get());
+}
+
+void App::showToast(const std::wstring& text) {
+    toastText_ = text;
+    toastStart_ = nowMs();
+    invalidate();
 }
 
 void App::drawCenteredMessage(ID2D1DeviceContext* dc, const std::wstring& text) {
@@ -464,17 +784,252 @@ void App::drawCenteredMessage(ID2D1DeviceContext* dc, const std::wstring& text) 
                   brush_.Get());
 }
 
+namespace {
+std::wstring fmtNum(const wchar_t* f, double v) {
+    wchar_t b[64];
+    swprintf(b, 64, f, v);
+    return b;
+}
+std::wstring fileTimeText(const FILETIME& ft) {
+    FILETIME local;
+    SYSTEMTIME st;
+    if (!FileTimeToLocalFileTime(&ft, &local) || !FileTimeToSystemTime(&local, &st)) return {};
+    wchar_t b[64];
+    swprintf(b, 64, L"%04u-%02u-%02u %02u:%02u", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute);
+    return b;
+}
+std::wstring bytesText(uint64_t n) {
+    if (n >= (uint64_t(1) << 30)) return fmtNum(L"%.2f GB", double(n) / double(1 << 30));
+    if (n >= (uint64_t(1) << 20)) return fmtNum(L"%.2f MB", double(n) / double(1 << 20));
+    if (n >= 1024) return fmtNum(L"%.1f KB", double(n) / 1024.0);
+    return std::to_wstring(n) + L" 字节";
+}
+}  // namespace
+
+// 直方图（Lightroom 式）：R/G/B 三个通道先在一个透明图层里"相加"，两两重叠成黄/青/品红，三者重叠是浅灰；
+// 再把这个图层正常叠到毛玻璃上。这样重叠处有上限、不会加成一片白，也不需要黑底，任何照片上颜色都一样。
+// 曲线先做一次平滑，竖向四等分细网格线。没有单独的亮度层。
+void App::drawHistogram(ID2D1DeviceContext* dc, const ImageInfo& in, D2D1_RECT_F r) {
+    float sm[3][256];
+    const float kern[5] = {1, 4, 6, 4, 1};  // 二项式平滑，去掉 JPEG 量化带来的锯齿
+    float peak = 1;
+    for (int c = 0; c < 3; ++c)
+        for (int i = 0; i < 256; ++i) {
+            float acc = 0, wsum = 0;
+            for (int t = -2; t <= 2; ++t) {
+                int j = i + t;
+                if (j < 0 || j > 255) continue;
+                acc += kern[t + 2] * float(in.hist[c][j]);
+                wsum += kern[t + 2];
+            }
+            sm[c][i] = acc / wsum;
+            if (i >= 2 && i <= 253) peak = std::max(peak, sm[c][i]);  // 两端截断尖峰不参与定高，顶到头即可
+        }
+    ComPtr<ID2D1Factory> f;
+    dc->GetFactory(&f);
+    float w = r.right - r.left, h = r.bottom - r.top;
+    auto shape = [&](int c) {
+        ComPtr<ID2D1PathGeometry> g;
+        ComPtr<ID2D1GeometrySink> sink;
+        if (FAILED(f->CreatePathGeometry(&g)) || FAILED(g->Open(&sink))) return g;
+        sink->BeginFigure({r.left, r.bottom}, D2D1_FIGURE_BEGIN_FILLED);
+        for (int i = 0; i < 256; ++i) {
+            float v = std::min(1.0f, sm[c][i] / peak * 0.95f);
+            sink->AddLine({r.left + float(i) * w / 255.0f, r.bottom - v * h});
+        }
+        sink->AddLine({r.right, r.bottom});
+        sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+        sink->Close();
+        return g;
+    };
+    dc->PushAxisAlignedClip(r, D2D1_ANTIALIAS_MODE_ALIASED);
+    float t = std::max(1.0f, std::floor(dpiScale()));
+    brush_->SetColor(D2D1::ColorF(1, 1, 1, 0.07f));
+    for (int q = 1; q < 4; ++q) {
+        float x = std::round(r.left + w * float(q) / 4.0f);
+        dc->FillRectangle(D2D1::RectF(x, r.top, x + t, r.bottom), brush_.Get());
+    }
+    // 图层内容从全透明开始；在里面相加。每个通道是 55% 不透明的柔和原色：
+    // 单独一个通道 = 半透明彩色；两个重叠 = 不透明的黄/青/品红；三个重叠 = 不透明浅灰 (≈0.67)。
+    dc->PushLayer(D2D1::LayerParameters1(r), nullptr);
+    dc->SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_ADD);
+    const D2D1_COLOR_F col[3] = {D2D1::ColorF(0.95f, 0.16f, 0.16f, 0.55f), D2D1::ColorF(0.16f, 0.90f, 0.20f, 0.55f),
+                                 D2D1::ColorF(0.18f, 0.32f, 1.00f, 0.55f)};
+    for (int c = 0; c < 3; ++c) {
+        brush_->SetColor(col[c]);
+        dc->FillGeometry(shape(c).Get(), brush_.Get());
+    }
+    dc->SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_SOURCE_OVER);
+    dc->PopLayer();
+    dc->PopAxisAlignedClip();
+}
+
+// 右上角浮动卡片：固定宽度，绑定窗口（全屏时不动，窗口模式随窗口），字号只跟 DPI，不随图缩放。
+void App::drawInfoPanel(ID2D1DeviceContext* dc) {
+    if (!panelFont_ || !panelTitleFont_) return;
+    float k = dpiScale(), pw = panelWidth(), pad = 18 * k, margin = 12 * k;
+    SizeF c = clientSize();
+    float top = std::round(32 * k) + margin;  // 让出顶部一行
+    float x0 = c.w - pw - margin;
+    float bottom = drawInfoContent(dc, x0 + pad, top + pad, pw - 2 * pad, false) + pad;
+    bottom = std::min(bottom, c.h - margin);
+    panelRect_ = D2D1::RectF(x0, top, x0 + pw, bottom);
+    drawGlass(dc, panelRect_, 0.36f, std::round(5 * k));  // 字多：叠色比工具条深一点，亮图上也看得清
+    dc->PushAxisAlignedClip(panelRect_, D2D1_ANTIALIAS_MODE_ALIASED);
+    drawInfoContent(dc, x0 + pad, top + pad, pw - 2 * pad, true);
+    dc->PopAxisAlignedClip();
+}
+
+float App::drawInfoContent(ID2D1DeviceContext* dc, float x, float y, float w, bool draw) {
+    float k = dpiScale();
+    std::wstring path = shown_.path.empty() ? currentPath() : shown_.path;
+    if (path.empty()) return y;
+    auto* dw = renderer_.dwrite();
+    auto text = [&](const std::wstring& t, IDWriteTextFormat* fmt, float tx, float tw, D2D1_COLOR_F color,
+                    DWRITE_WORD_WRAPPING wrap = DWRITE_WORD_WRAPPING_WRAP) {
+        ComPtr<IDWriteTextLayout> l;
+        if (FAILED(dw->CreateTextLayout(t.c_str(), UINT32(t.size()), fmt, tw, 1000 * k, &l))) return 0.0f;
+        l->SetWordWrapping(wrap);
+        DWRITE_TEXT_METRICS m;
+        l->GetMetrics(&m);
+        if (draw) {
+            brush_->SetColor(color);
+            dc->DrawTextLayout({tx, y}, l.Get(), brush_.Get());
+        }
+        return m.height;
+    };
+    const D2D1_COLOR_F white = D2D1::ColorF(1, 1, 1, 0.95f), gray = D2D1::ColorF(1, 1, 1, 0.55f);
+
+    size_t slash = path.find_last_of(L'\\');
+    y += text(path.substr(slash + 1), panelTitleFont_.Get(), x, w, white) + 14 * k;
+
+    auto it = info_.find(path);
+    const ImageInfo* in = it == info_.end() ? nullptr : it->second.get();
+    auto anim = anims_.find(path);
+    if (anim != anims_.end() && anim->second->frames.size() > 1) {
+        // 动图：不画直方图，改成"帧一览"——每帧一个小图排成网格，正在播的那帧加蓝框。
+        // 帧多时增加列数、缩小每格，网格高度不超过窗口的 45%。
+        const Anim& a = *anim->second;
+        size_t n = a.frames.size();
+        D2D1_SIZE_U fs = a.frames[0]->GetPixelSize();
+        float aspect = fs.width ? float(fs.height) / float(fs.width) : 1.0f;
+        float gap = std::round(4 * k), maxH = clientSize().h * 0.45f;
+        size_t cols = 5;
+        auto cellW = [&](size_t c) { return std::floor((w - gap * float(c - 1)) / float(c)); };
+        auto gridH = [&](size_t c) {
+            size_t rows = (n + c - 1) / c;
+            return float(rows) * std::round(cellW(c) * aspect) + gap * float(rows - 1);
+        };
+        while (gridH(cols) > maxH && cols < 24) ++cols;
+        float cw = cellW(cols), ch = std::round(cw * aspect), rad = std::round(3 * k);
+        if (draw) {
+            for (size_t i = 0; i < n; ++i) {
+                float fx = x + float(i % cols) * (cw + gap), fy = y + float(i / cols) * (ch + gap);
+                D2D1_RECT_F r = D2D1::RectF(fx, fy, fx + cw, fy + ch);
+                if (backdrop_ != 0) {  // 和大图一致：选了背景才垫
+                    D2D1_MATRIX_3X2_F old;
+                    dc->GetTransform(&old);
+                    drawBackdrop(dc, r, 1.0f);
+                    dc->SetTransform(old);
+                }
+                dc->DrawBitmap(a.frames[i].Get(), &r, 1.0f, D2D1_INTERPOLATION_MODE_LINEAR, nullptr, nullptr);
+                if (i == a.index % n) {
+                    float t = std::round(2 * k);
+                    brush_->SetColor(accentColor());
+                    dc->DrawRoundedRectangle(
+                        D2D1::RoundedRect(D2D1::RectF(r.left - t / 2, r.top - t / 2, r.right + t / 2, r.bottom + t / 2),
+                                          rad + t / 2, rad + t / 2),
+                        brush_.Get(), t);
+                }
+            }
+        }
+        y += gridH(cols) + 18 * k;
+    } else {
+        D2D1_RECT_F hr = D2D1::RectF(x, y, x + w, y + std::round(110 * k));
+        if (draw) {
+            brush_->SetColor(D2D1::ColorF(0, 0, 0, 0.16f));  // 只压暗一点点，仍是毛玻璃
+            float hrad = std::round(4 * k);
+            dc->FillRoundedRectangle(D2D1::RoundedRect(hr, hrad, hrad), brush_.Get());
+            if (in && in->hasHist) drawHistogram(dc, *in, hr);
+        }
+        y = hr.bottom + 18 * k;
+    }
+
+    float lw = 76 * k;
+    auto row = [&](const wchar_t* label, const std::wstring& value,
+                   DWRITE_WORD_WRAPPING wrap = DWRITE_WORD_WRAPPING_WRAP) {
+        if (value.empty()) return;
+        float h1 = text(label, panelFont_.Get(), x, lw, gray);
+        float h2 = text(value, panelFont_.Get(), x + lw, w - lw, white, wrap);
+        y += std::max(h1, h2) + 7 * k;
+    };
+    auto rule = [&]() {
+        y += 4 * k;
+        if (draw) {
+            brush_->SetColor(D2D1::ColorF(1, 1, 1, 0.14f));
+            dc->FillRectangle(D2D1::RectF(x, y, x + w, y + std::max(1.0f, std::floor(k))), brush_.Get());
+        }
+        y += 11 * k;
+    };
+
+    auto sz = imageSize_.find(path);
+    if (sz != imageSize_.end() && sz->second.first) {
+        double mp = double(sz->second.first) * sz->second.second / 1e6;
+        row(L"尺寸", std::to_wstring(sz->second.first) + L" × " + std::to_wstring(sz->second.second) +
+                         fmtNum(L"（%.1f MP）", mp));
+    }
+    WIN32_FILE_ATTRIBUTE_DATA fa;
+    if (GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fa)) {
+        row(L"大小", bytesText((uint64_t(fa.nFileSizeHigh) << 32) | fa.nFileSizeLow));
+        if (in) {
+            std::wstring fmt = in->format;
+            if (in->frames > 1) {
+                fmt += L" 动画，" + std::to_wstring(in->frames) + L" 帧";
+                if (in->fileFrames > in->frames)
+                    fmt += L"（文件里 " + std::to_wstring(in->fileFrames) + L" 帧，相同的已合并）";
+            }
+            row(L"格式", fmt);
+        }
+        if (anim != anims_.end() && anim->second->frames.size() > 1) {  // 播一遍的时长
+            double total = 0;
+            for (UINT d : anim->second->delays) total += d;
+            row(L"时长", fmtNum(L"%.2f 秒（循环）", total / 1000.0));
+        }
+        row(L"修改时间", fileTimeText(fa.ftLastWriteTime));
+    } else if (in) {
+        row(L"格式", in->format);
+    }
+
+    if (in && (!in->camera.empty() || in->fnumber > 0 || in->exposure > 0 || in->iso)) {
+        rule();
+        row(L"拍摄时间", in->dateTaken);
+        row(L"相机", in->camera);
+        row(L"镜头", in->lens);
+        if (in->fnumber > 0) row(L"光圈", fmtNum(L"f/%.3g", in->fnumber));
+        if (in->exposure > 0)
+            row(L"快门", in->exposure >= 0.3 ? fmtNum(L"%.3g 秒", in->exposure)
+                                            : L"1/" + std::to_wstring(std::lround(1.0 / in->exposure)) + L" 秒");
+        if (in->iso) row(L"ISO", std::to_wstring(in->iso));
+        if (in->focal > 0) row(L"焦距", fmtNum(L"%.3g mm", in->focal));
+        if (in->hasBias)
+            row(L"曝光补偿", std::fabs(in->bias) < 0.05 ? std::wstring(L"0 EV") : fmtNum(L"%+.1f EV", in->bias));
+    }
+    rule();
+    row(L"路径", path, DWRITE_WORD_WRAPPING(4) /* CHARACTER：长路径任意位置折行 */);
+    return y - 7 * k;
+}
+
 void App::layoutToolbar(D2D1_RECT_F& bar, D2D1_RECT_F (&btn)[BtnCount]) const {
     float k = dpiScale();
-    float bs = 44 * k, gap = 6 * k, pad = 8 * k;
-    constexpr float n = BtnCount;
-    float w = n * bs + (n - 1) * gap + 2 * pad, h = bs + 2 * pad;
+    float bw = std::round(48 * k), bh = std::round(40 * k);
+    float w = float(BtnCount) * bw, h = bh;
     SizeF vp = viewportSize();
-    float x0 = std::floor((vp.w - w) / 2), y0 = std::floor(vp.h - h - 32 * k);
+    // 工具条放在胶片条上方，并让出缩略图放大（Dock 效果，最多高出约 0.65 格）的空间，放大时不会被挡住
+    float x0 = std::floor((vp.w - w) / 2), y0 = std::floor(vp.h - filmBarH() - 0.65f * filmCell() - h - 8 * k);
     bar = {x0, y0, x0 + w, y0 + h};
     for (int i = 0; i < BtnCount; ++i) {
-        float x = x0 + pad + float(i) * (bs + gap);
-        btn[i] = {x, y0 + pad, x + bs, y0 + pad + bs};
+        float x = x0 + float(i) * bw;
+        btn[i] = {x, y0, x + bw, y0 + bh};
     }
 }
 
@@ -482,8 +1037,17 @@ void App::drawChrome(ID2D1DeviceContext* dc) {
     float k = dpiScale();
     SizeF vp = viewportSize();
 
-    // 左上角信息：文件名 · 序号 · 尺寸 · 缩放
-    if (infoFont_ && !shown_.path.empty()) {
+    // 顶部一行（贴屏幕顶边，像标题栏）：左边 文件名 · 序号 · 尺寸 · 缩放，右边全屏时的窗口按钮
+    float barH = std::round(32 * k);
+    auto fadeLayer = [&](float a) {
+        dc->PushLayer(D2D1::LayerParameters1(D2D1::InfiniteRect(), nullptr, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                                             D2D1::IdentityMatrix(), a),
+                      nullptr);
+    };
+    bool drawTop = topAlpha_ > 0.001f;
+    if (drawTop) fadeLayer(topAlpha_);
+    if (drawTop && !shown_.path.empty()) {
+        drawGlass(dc, D2D1::RectF(-2, -2, clientSize().w + 2, barH));  // 左/上/右边框画到屏外，只留底边亮线
         std::wstring info = files_.name(cur_) + L"    " + std::to_wstring(cur_ + 1) + L" / " +
                             std::to_wstring(files_.size());
         if (shown_.preview || shown_.full) {
@@ -492,64 +1056,344 @@ void App::drawChrome(ID2D1DeviceContext* dc) {
                     std::to_wstring(int(std::lround(view_.scale() * 100))) + L"%";
         }
         ComPtr<IDWriteTextLayout> layout;
-        if (SUCCEEDED(renderer_.dwrite()->CreateTextLayout(info.c_str(), UINT32(info.size()), infoFont_.Get(),
-                                                           vp.w * 0.7f, 64 * k, &layout))) {
+        if (infoFont_ && SUCCEEDED(renderer_.dwrite()->CreateTextLayout(info.c_str(), UINT32(info.size()),
+                                                                        infoFont_.Get(), vp.w * 0.7f, barH, &layout))) {
             DWRITE_TEXT_METRICS tm;
             layout->GetMetrics(&tm);
-            float x = 20 * k, y = 18 * k, px = 12 * k, py = 7 * k;
-            brush_->SetColor(D2D1::ColorF(0.08f, 0.08f, 0.08f, 0.78f));
-            dc->FillRoundedRectangle(
-                D2D1::RoundedRect(D2D1::RectF(x, y, x + tm.width + 2 * px, y + tm.height + 2 * py), 8 * k, 8 * k),
-                brush_.Get());
             brush_->SetColor(D2D1::ColorF(1, 1, 1, 0.92f));
-            dc->DrawTextLayout(D2D1::Point2F(x + px, y + py), layout.Get(), brush_.Get());
+            dc->DrawTextLayout(D2D1::Point2F(14 * k, std::round((barH - tm.height) / 2)), layout.Get(), brush_.Get());
         }
     }
 
+    if (drawTop) dc->PopLayer();  // 顶部一行（左边信息）画完
+
+    if (bottomAlpha_ > 0.001f) {
+        fadeLayer(bottomAlpha_);
+        drawFilmstrip(dc);
+        drawToolbar(dc);
+        dc->PopLayer();
+    }
+
+    // 全屏时右上角的窗口按钮（Win10 标题栏尺寸 46×32，关闭键悬停变红）
+    D2D1_RECT_F cap[3];
+    bool capOn = drawTop && layoutCaption(cap);
+    if (capOn) fadeLayer(topAlpha_);
+    if (capOn) {
+        const wchar_t glyphs[3] = {kGlyphCapMin, kGlyphCapRestore, kGlyphCapClose};
+        for (int i = 0; i < 3; ++i) {
+            Button b = Button(BtnCapMin + i);
+            bool isClose = b == BtnCapClose;
+            if (hover_ == b) {
+                bool down = pressed_ == b;
+                if (isClose)
+                    brush_->SetColor(down ? D2D1::ColorF(0xF1707A) : D2D1::ColorF(0xE81123));
+                else
+                    brush_->SetColor(D2D1::ColorF(1, 1, 1, down ? 0.20f : 0.10f));
+                dc->FillRectangle(cap[i], brush_.Get());
+            }
+            brush_->SetColor(D2D1::ColorF(1, 1, 1, 1));
+            if (captionFont_) dc->DrawTextW(&glyphs[i], 1, captionFont_.Get(), cap[i], brush_.Get());
+        }
+    }
+    if (capOn) dc->PopLayer();
+}
+
+void App::drawToolbar(ID2D1DeviceContext* dc) {
+    float k = dpiScale();
     // 底部工具条
     D2D1_RECT_F bar, btn[BtnCount];
     layoutToolbar(bar, btn);
-    brush_->SetColor(D2D1::ColorF(0.10f, 0.10f, 0.10f, 0.82f));
-    dc->FillRoundedRectangle(D2D1::RoundedRect(bar, 14 * k, 14 * k), brush_.Get());
+    float rad = std::round(5 * k);
+    drawGlass(dc, bar, 0.24f, rad);
+    auto highlight = [&](const D2D1_RECT_F& r, float a) {  // 按钮高亮：内缩一点的小圆角块
+        float in = std::round(3 * k);
+        brush_->SetColor(D2D1::ColorF(1, 1, 1, a));
+        dc->FillRoundedRectangle(
+            D2D1::RoundedRect(D2D1::RectF(r.left + in, r.top + in, r.right - in, r.bottom - in), rad - 1, rad - 1),
+            brush_.Get());
+    };
 
-    float sw = 2.0f * k;
     for (int i = 0; i < BtnCount; ++i) {
         const D2D1_RECT_F& r = btn[i];
-        if (i == hover_) {
-            brush_->SetColor(D2D1::ColorF(1, 1, 1, i == pressed_ ? 0.24f : 0.14f));
-            dc->FillRoundedRectangle(D2D1::RoundedRect(r, 10 * k, 10 * k), brush_.Get());
+        if (i == BtnInfo && infoOpen_) highlight(r, 0.16f);  // 面板开着：按钮保持按下的样子
+        if (i == hover_) highlight(r, i == pressed_ ? 0.20f : 0.10f);
+        brush_->SetColor(D2D1::ColorF(1, 1, 1, 1));
+        if (i == BtnFit && view_.isFit() && view_.fitScale() < 1.0f) {  // 当前是适应 -> 按钮切到 1:1
+            if (labelFont_) dc->DrawTextW(L"1:1", 3, labelFont_.Get(), r, brush_.Get());
+            continue;
         }
-        brush_->SetColor(D2D1::ColorF(1, 1, 1, 0.92f));
         D2D1_POINT_2F c{(r.left + r.right) / 2, (r.top + r.bottom) / 2};
-        switch (i) {
-            case BtnPrev: drawChevron(dc, brush_.Get(), stroke_.Get(), c, 8 * k, true, sw); break;
-            case BtnNext: drawChevron(dc, brush_.Get(), stroke_.Get(), c, 8 * k, false, sw); break;
-            case BtnRotL: drawRotate(dc, brush_.Get(), stroke_.Get(), c, 8 * k, true, sw); break;
-            case BtnRotR: drawRotate(dc, brush_.Get(), stroke_.Get(), c, 8 * k, false, sw); break;
-            case BtnFit:
-                if (view_.isFit() && view_.fitScale() < 1.0f) {  // 当前是适应 → 按钮切到 1:1
-                    if (labelFont_) dc->DrawTextW(L"1:1", 3, labelFont_.Get(), r, brush_.Get());
-                } else {
-                    drawFit(dc, brush_.Get(), stroke_.Get(), c, 8 * k, sw);
-                }
-                break;
+        ID2D1SvgDocument* svg = toolbarSvg_[i].Get();
+        if (svg) {
+            ComPtr<ID2D1DeviceContext5> dc5;
+            dc->QueryInterface(IID_PPV_ARGS(&dc5));
+            float h = 10 * k;  // 图标 20×20（逻辑像素）
+            drawSvg(dc5.Get(), svg, D2D1::RectF(c.x - h, c.y - h, c.x + h, c.y + h));
+            continue;
+        }
+        wchar_t g = i == BtnPrev   ? kGlyphPrev
+                    : i == BtnNext ? kGlyphNext
+                    : i == BtnFit  ? kGlyphFit
+                    : i == BtnInfo ? wchar_t(0xE946)  // MDL2 Info
+                                   : kGlyphRotate;
+        if (i == BtnRotL) dc->SetTransform(D2D1::Matrix3x2F::Scale(-1, 1, c));
+        if (iconFont_) dc->DrawTextW(&g, 1, iconFont_.Get(), r, brush_.Get());
+        dc->SetTransform(D2D1::Matrix3x2F::Identity());
+    }
+
+}
+
+// ---- 底部胶片条：一排方形缩略图（居中裁切），当前张居中、白框高亮；点击跳转，滚轮左右翻看 ----
+float App::filmCell() const { return std::round(56 * dpiScale()); }
+float App::filmBarH() const { return filmCell() + 2 * std::round(8 * dpiScale()); }
+
+// 第 i 格离指针有多"近"：0..1（已乘上放大程度）。蒙版明暗按它走，越近越亮。
+float App::filmFocus(long i) const {
+    if (filmMag_ <= 0.001f) return 0.0f;
+    float step = filmCell() + std::round(4 * dpiScale());
+    float base = viewportSize().w / 2 + (float(i) - filmCenter_) * step;
+    float d = std::fabs(base - filmMouseX_), radius = 1.5f * step;  // 和放大用同一半径
+    float f = d < radius ? (std::cos(3.14159265f * d / radius) + 1) / 2 : 0.0f;
+    return f * filmMag_;
+}
+
+// 第 i 格在屏幕上的位置（macOS 程序坞式放大）。
+// 把放大看成对横坐标做局部拉伸：拉伸率 = 1 + (峰值-1)·放大程度·f(距指针的距离)，f 是半径 R 内的余弦钟形。
+// 积分得到映射 X(x) = x + sign(x-m)·(峰值-1)·放大程度·F(|x-m|)，F(d) = d/2 + R/(2π)·sin(πd/R)（d≥R 时为 R/2）。
+// 每格两条边各自映射过去就是它放大后的位置：指针下那一点不动；R 以外的格子只整体让开固定距离，
+// 鼠标怎么移它们都不动 —— 只有指针附近两三格在变形，整排不会跟着鼠标来回晃。
+D2D1_RECT_F App::filmCellRect(long i) const {
+    float k = dpiScale(), cell = filmCell(), step = cell + std::round(4 * k);
+    SizeF vp = viewportSize();
+    float bottom = vp.h - filmBarH() + std::round(8 * k) + cell;
+    float bc = vp.w / 2 + (float(i) - filmCenter_) * step;  // 基础中心
+    float l = bc - cell / 2, r = bc + cell / 2;
+    if (filmMag_ > 0.001f) {
+        const float peak = 1.9f, radius = 1.5f * step, pi = 3.14159265f;
+        float amp = (peak - 1) * filmMag_;
+        auto X = [&](float x) {
+            float d = x - filmMouseX_, ad = std::fabs(d);
+            float F = ad < radius ? ad / 2 + radius / (2 * pi) * std::sin(pi * ad / radius) : radius / 2;
+            return x + (d < 0 ? -amp * F : amp * F);
+        };
+        l = X(l);
+        r = X(r);
+    }
+    l = std::round(l);
+    r = std::round(r);  // 对齐整像素，边缘不闪
+    return D2D1::RectF(l, bottom - (r - l), r, bottom);
+}
+
+// 胶片条范围：条本身，加上放大后往上长出去的缩略图（点那一截也要算点缩略图，不能漏到底下的大图上）
+bool App::overFilm(PointF p) const {
+    if (!chromeVisible_ || files_.empty()) return false;
+    return p.y >= viewportSize().h - filmBarH() || hitThumb(p) >= 0;
+}
+
+void App::clampFilm() {
+    float step = filmCell() + std::round(4 * dpiScale()), n = float(files_.size());
+    float half = viewportSize().w / 2 / step - 0.5f;  // 视口一半能放几格（中心到边）
+    if (n <= 2 * half + 1)
+        filmCenter_ = (n - 1) / 2;  // 一排放得下：整排居中，不滚
+    else
+        filmCenter_ = std::clamp(filmCenter_, half, n - 1 - half);
+}
+
+void App::ensureFilmVisible() {
+    float step = filmCell() + std::round(4 * dpiScale());
+    float half = viewportSize().w / 2 / step - 1.0f;  // 留一格余量，当前张不贴边
+    float c = float(cur_);
+    if (c < filmCenter_ - half) filmCenter_ = c + half;
+    if (c > filmCenter_ + half) filmCenter_ = c - half;
+    clampFilm();
+}
+
+int App::hitThumb(PointF p) const {
+    float above = filmMag_ > 0.001f ? filmCell() : 0.0f;  // 放大的格子往上长出胶片条
+    if (!chromeVisible_ || files_.empty() || p.y < viewportSize().h - filmBarH() - above) return -1;
+    float step = filmCell() + std::round(4 * dpiScale());
+    long guess = std::lround(filmCenter_ + (p.x - viewportSize().w / 2) / step);
+    long best = -1;
+    float bestD = 1e30f;
+    for (long i = guess - 4; i <= guess + 4; ++i) {  // 放大后格子会被推开，附近几格都看一下
+        if (i < 0 || i >= long(files_.size())) continue;
+        D2D1_RECT_F r = filmCellRect(i);
+        if (p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom) return int(i);
+        // 落在缝里或格子上方的空白：取水平距离最近的那格（只在胶片条范围内）
+        float d = p.x < r.left ? r.left - p.x : p.x >= r.right ? p.x - r.right : 0.0f;
+        if (p.y >= viewportSize().h - filmBarH() && d < bestD) {
+            bestD = d;
+            best = i;
         }
     }
+    return bestD <= std::round(4 * dpiScale()) ? int(best) : -1;
+}
+
+void App::drawFilmstrip(ID2D1DeviceContext* dc) {
+    if (files_.empty()) return;
+    float k = dpiScale(), cell = filmCell();
+    SizeF vp = viewportSize();
+    drawGlass(dc, D2D1::RectF(-2, vp.h - filmBarH(), vp.w + 2, vp.h + 2));
+
+    clampFilm();  // 窗口大小可能变了
+    float step = cell + std::round(4 * k);
+    long half = long(vp.w / 2 / step) + 2, n = long(files_.size());
+    long mid = std::lround(filmCenter_);
+    long lo = std::max(0L, mid - half), hi = std::min(n - 1, mid + half);
+
+    std::vector<std::wstring> want;  // 看得见的、还没有的缩略图，离中间近的先要
+    for (long d = 0; d <= half; ++d)
+        for (long i : {mid + d, mid - d}) {
+            if (i < lo || i > hi || (d == 0 && i != mid)) continue;
+            std::wstring p = files_.path(size_t(i));
+            if (!thumbs_.count(p) && !thumbFailed_.count(p) && std::find(want.begin(), want.end(), p) == want.end())
+                want.push_back(p);
+        }
+    if (want != thumbAsked_) {
+        thumbAsked_ = want;
+        thumbLoader_.setQueue(want, UINT(cell * 1.8f));  // 按放大后的尺寸要，放大了也清晰
+    }
+
+    float trad = std::round(5 * k);  // 缩略图圆角
+    for (long i = lo; i <= hi; ++i) {
+        D2D1_RECT_F r = filmCellRect(i);
+        if (r.right < 0 || r.left > vp.w) continue;
+        D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(r, trad, trad);
+        auto it = thumbs_.find(files_.path(size_t(i)));
+        ComPtr<ID2D1BitmapBrush1> bb;
+        if (it != thumbs_.end() &&
+            SUCCEEDED(dc->CreateBitmapBrush(it->second.Get(),
+                                            D2D1::BitmapBrushProperties1(D2D1_EXTEND_MODE_CLAMP, D2D1_EXTEND_MODE_CLAMP,
+                                                                         D2D1_INTERPOLATION_MODE_LINEAR),
+                                            &bb))) {
+            // 居中裁成正方形：把位图中间的 side×side 映射到格子 r
+            D2D1_SIZE_U sz = it->second->GetPixelSize();
+            float side = float(std::min(sz.width, sz.height));
+            float sx = (float(sz.width) - side) / 2, sy = (float(sz.height) - side) / 2;
+            float sc = (r.right - r.left) / side;
+            bb->SetTransform(D2D1::Matrix3x2F::Translation(-sx, -sy) * D2D1::Matrix3x2F::Scale(sc, sc) *
+                             D2D1::Matrix3x2F::Translation(r.left, r.top));
+            dc->FillRoundedRectangle(rr, bb.Get());
+        } else {
+            brush_->SetColor(D2D1::ColorF(1, 1, 1, 0.08f));
+            dc->FillRoundedRectangle(rr, brush_.Get());
+        }
+        // 黑灰蒙版：只在鼠标在胶片条上时出现（随放大一起淡入淡出）；指针附近亮、远处暗；当前这张始终全亮
+        if (size_t(i) != cur_) {
+            float dim = 0.52f * (filmMag_ - filmFocus(i));  // filmMag_=0（鼠标不在条上）时完全不暗
+            if (dim > 0.01f) {
+                brush_->SetColor(D2D1::ColorF(0.04f, 0.04f, 0.05f, dim));
+                dc->FillRoundedRectangle(rr, brush_.Get());
+            }
+        }
+    }
+
+    // 边框最后画，压在邻居之上。都画在缩略图外侧，不遮图。
+    auto ring = [&](D2D1_RECT_F r, float out, float width, D2D1_COLOR_F c) {  // 外扩 out 处画宽 width 的框
+        float o = out + width / 2;
+        brush_->SetColor(c);
+        dc->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(r.left - o, r.top - o, r.right + o, r.bottom + o),
+                                                   trad + o, trad + o),
+                                 brush_.Get(), width);
+    };
+    float px = std::max(1.0f, std::floor(k));
+    if (thumbHover_ >= 0 && size_t(thumbHover_) != cur_ && thumbHover_ >= lo && thumbHover_ <= hi) {
+        D2D1_RECT_F r = filmCellRect(thumbHover_);
+        for (int s = 4; s >= 1; --s)  // 柔和投影：几圈逐渐变淡的深色外框，像浮起来
+            ring(r, float(s) * 2 * px, 2 * px, D2D1::ColorF(0, 0, 0, 0.10f));
+        ring(r, 0, std::round(2 * k), D2D1::ColorF(1, 1, 1, 0.95f));  // 白框 = 鼠标指着的
+    }
+    if (long(cur_) >= lo && long(cur_) <= hi) {
+        D2D1_RECT_F r = filmCellRect(long(cur_));
+        float t = std::round(3 * k);
+        ring(r, t, px, D2D1::ColorF(0, 0, 0, 0.55f));  // 外侧细深色描边：亮照片上也分得清
+        ring(r, 0, t, accentColor());                 // 系统强调色粗框 = 当前这张
+    }
+}
+
+// 当前张边框颜色：用 Windows 强调色（设置 → 个性化 → 颜色），但它要够鲜艳、够亮才用——
+// 很多人的强调色是灰色/深色，压在深色胶片条上看不见，这时用 Windows 深色模式下的亮蓝 #4CC2FF。
+D2D1_COLOR_F App::accentColor() const {
+    DWORD argb = 0;
+    BOOL opaque = FALSE;
+    if (SUCCEEDED(DwmGetColorizationColor(&argb, &opaque))) {
+        float r = float((argb >> 16) & 0xFF) / 255.0f, g = float((argb >> 8) & 0xFF) / 255.0f,
+              b = float(argb & 0xFF) / 255.0f;
+        float mx = std::max({r, g, b}), mn = std::min({r, g, b});
+        float sat = mx > 0 ? (mx - mn) / mx : 0;
+        if (sat > 0.4f && mx > 0.45f) return D2D1::ColorF(r, g, b, 1.0f);
+    }
+    return D2D1::ColorF(0x4CC2FF);
+}
+
+bool App::layoutCaption(D2D1_RECT_F (&cap)[3]) const {
+    if (windowed_) return false;  // 窗口模式用系统标题栏
+    float k = dpiScale();
+    float w = std::round(46 * k), h = std::round(32 * k);
+    float x0 = clientSize().w - 3 * w;
+    for (int i = 0; i < 3; ++i) cap[i] = {x0 + float(i) * w, 0, x0 + float(i + 1) * w, h};
+    return true;
 }
 
 // ============================================================================
 // 交互
 // ============================================================================
 
-void App::showChrome() {
-    SetTimer(hwnd_, kTimerChrome, kChromeMs, nullptr);
-    if (!chromeVisible_) {
-        chromeVisible_ = true;
-        invalidate();
+void App::updateChromeZones(bool moved) {
+    POINT pt;
+    GetCursorPos(&pt);
+    bool inside = GetCapture() == hwnd_ || WindowFromPoint(pt) == hwnd_;
+    ScreenToClient(hwnd_, &pt);
+    bool bottom = chromeVisible_, top = topVisible_;
+    if (!inside || dragging_) {  // 拖图片时、鼠标出了窗口：都收起
+        bottom = top = false;
+    } else {
+        if (moved) {  // 鼠标一动：底部条出来，并重新开始 2 秒计时
+            bottom = true;
+            SetTimer(hwnd_, kTimerIdle, kIdleMs, nullptr);
+        }
+        bool inTop = float(pt.y) < 72 * dpiScale();
+        if (inTop) {
+            top = true;
+            KillTimer(hwnd_, kTimerTopLeave);
+        } else if (top && moved) {
+            SetTimer(hwnd_, kTimerTopLeave, kTopLeaveMs, nullptr);  // 离开顶部：稍等再淡出
+        }
     }
+    if (bottom == chromeVisible_ && top == topVisible_) return;
+    chromeVisible_ = bottom;
+    topVisible_ = top;
+    hover_ = hitButton({float(pt.x), float(pt.y)});
+    thumbHover_ = hitThumb({float(pt.x), float(pt.y)});
+    if (fadeLastT_ == 0) fadeLastT_ = nowMs();
+    invalidate();
+}
+
+bool App::stepFade() {
+    double now = nowMs();
+    float dt = fadeLastT_ > 0 ? float(now - fadeLastT_) : 16.0f;
+    fadeLastT_ = now;
+    auto step = [&](float& a, bool target) {
+        float rate = target ? dt / 120.0f : dt / 280.0f;  // 淡入 0.12 秒，淡出 0.28 秒
+        a = target ? std::min(1.0f, a + rate) : std::max(0.0f, a - rate);
+        return a != (target ? 1.0f : 0.0f);
+    };
+    bool b = step(bottomAlpha_, chromeVisible_), t = step(topAlpha_, topVisible_);
+    bool on = filmMagOn_ && chromeVisible_ && !filmDragging_;
+    float mr = dt / 120.0f;  // 放大/缩回 0.12 秒
+    float m0 = filmMag_;
+    filmMag_ = on ? std::min(1.0f, filmMag_ + mr) : std::max(0.0f, filmMag_ - mr);
+    bool m = filmMag_ != m0 || filmMag_ != (on ? 1.0f : 0.0f);
+    if (!b && !t && !m) fadeLastT_ = 0;
+    return b || t || m;
 }
 
 App::Button App::hitButton(PointF p) const {
+    D2D1_RECT_F cap[3];
+    if (topVisible_ && layoutCaption(cap))
+        for (int i = 0; i < 3; ++i)
+            if (inRect(cap[i], p)) return Button(BtnCapMin + i);
+    if (!chromeVisible_) return BtnNone;
     D2D1_RECT_F bar, btn[BtnCount];
     layoutToolbar(bar, btn);
     for (int i = 0; i < BtnCount; ++i)
@@ -560,7 +1404,11 @@ App::Button App::hitButton(PointF p) const {
 bool App::overToolbar(PointF p) const {
     D2D1_RECT_F bar, btn[BtnCount];
     layoutToolbar(bar, btn);
-    return inRect(inflate(bar, 8 * dpiScale()), p);
+    D2D1_RECT_F cap[3];  // 右上角窗口按钮也算"工具条"：不触发点背景关闭
+    if (topVisible_ && layoutCaption(cap) &&
+        inRect(D2D1::RectF(cap[0].left, cap[0].top, cap[2].right, cap[2].bottom), p))
+        return true;
+    return chromeVisible_ && (inRect(inflate(bar, 8 * dpiScale()), p) || p.y >= viewportSize().h - filmBarH());
 }
 
 bool App::overImage(PointF p) const {
@@ -571,32 +1419,145 @@ void App::press(Button b) {
     switch (b) {
         case BtnPrev: navigate(-1); return;
         case BtnNext: navigate(1); return;
-        case BtnRotL: view_.rotate(-1); break;
-        case BtnRotR: view_.rotate(1); break;
+        case BtnRotL: zooming_ = false; view_.rotate(-1); break;
+        case BtnRotR: zooming_ = false; view_.rotate(1); break;
         case BtnFit: {
             SizeF vp = viewportSize();
             toggleFitActual({vp.w / 2, vp.h / 2});
             return;
         }
+        case BtnCapMin:
+            hover_ = BtnNone;
+            ShowWindow(hwnd_, SW_MINIMIZE);
+            return;
+        case BtnCapRestore: hover_ = BtnNone; toggleWindowed(); return;
+        case BtnCapClose: PostMessageW(hwnd_, WM_CLOSE, 0, 0); return;
+        case BtnInfo: toggleInfo(); return;
         default: return;
     }
     invalidate();
 }
 
+// ---- 手形光标：Phosphor 手形（白色剪影 + 黑色线稿），按当前 DPI 的系统光标尺寸矢量渲染 ----
+void App::updateCursor() {
+    if (cursorDpi_ != dpi_) {
+        for (HCURSOR* h : {&handOpen_, &handClosed_, &handPoint_}) {
+            if (*h) DestroyCursor(*h);
+            *h = nullptr;
+        }
+        int size = GetSystemMetricsForDpi(SM_CXCURSOR, dpi_);
+        if (size < 16) size = 32;
+        handOpen_ = makeSvgCursor(resourceText(IDR_SVG_HAND_PALM_FILL), resourceText(IDR_SVG_HAND_PALM_LINE), size,
+                                  0.8f, 128, 128);
+        handClosed_ = makeSvgCursor(resourceText(IDR_SVG_HAND_GRAB_FILL), resourceText(IDR_SVG_HAND_GRAB_LINE), size,
+                                    0.8f, 128, 150);
+        handPoint_ = makeSvgCursor(resourceText(IDR_SVG_HAND_POINT_FILL), resourceText(IDR_SVG_HAND_POINT_LINE), size,
+                                   0.8f, 112, 18);  // 热点在食指尖
+        cursorDpi_ = dpi_;
+    }
+    POINT pt;
+    GetCursorPos(&pt);
+    ScreenToClient(hwnd_, &pt);
+    PointF p{float(pt.x), float(pt.y)};
+    HCURSOR c = LoadCursorW(nullptr, IDC_ARROW);
+    bool onToolbar = overToolbar(p) || overPanel(p);
+    if (filmDragging_ && handClosed_)
+        c = handClosed_;
+    else if (pressed_ != BtnNone || (!mouseDown_ && (hitButton(p) != BtnNone || overPanel(p) || hitThumb(p) >= 0)))
+        c = handPoint_ ? handPoint_ : LoadCursorW(nullptr, IDC_HAND);  // 可点的按钮：指向手
+    else if (mouseDown_ && (dragging_ || overImage(p)) && handClosed_)
+        c = handClosed_;  // 拖动中：握拳
+    else if (!mouseDown_ && !onToolbar && overImage(p) && handOpen_)
+        c = handOpen_;  // 图比窗口大、可以拖：张开的手
+    SetCursor(c);
+}
+
+// 视图或工具条变化后，鼠标没动也要立即换光标（系统只在鼠标移动时发 WM_SETCURSOR）。
+void App::refreshCursorIfInside() {
+    if (GetCapture() == hwnd_) return updateCursor();
+    POINT pt;
+    GetCursorPos(&pt);
+    if (WindowFromPoint(pt) != hwnd_) return;
+    ScreenToClient(hwnd_, &pt);
+    RECT rc;
+    GetClientRect(hwnd_, &rc);
+    if (PtInRect(&rc, pt)) updateCursor();
+}
+
+// ---- 平滑缩放：滚轮只改目标倍率，画面用临界阻尼弹簧追目标（对数空间，放大缩小手感一致）。
+//      临界阻尼 = 最快到位且不冲过头、不回弹；带速度连续，连续滚动时不会一顿一顿。
+namespace {
+constexpr float kSpringOmega = 28.0f;  // 固有角频率（rad/s），越大越快，约 0.2 秒到位
+}  // namespace
+
+void App::stepZoom() {
+    if (!zooming_) return;
+    double now = nowMs();
+    float dt = std::min(float(now - zoomLastT_) / 1000.0f, 1.0f / 30.0f);
+    zoomLastT_ = now;
+    float x = std::log(view_.scale()), t = std::log(zoomTarget_), v = zoomVel_;
+    int n = std::max(1, int(std::ceil(dt / 0.004f)));  // 小步长积分，稳定
+    float h = dt / float(n);
+    for (int i = 0; i < n; ++i) {
+        float acc = kSpringOmega * kSpringOmega * (t - x) - 2.0f * kSpringOmega * v;
+        v += acc * h;
+        x += v * h;
+    }
+    zoomVel_ = v;
+    if (std::fabs(t - x) < 0.0015f && std::fabs(v) < 0.02f) {
+        zooming_ = false;
+        zoomVel_ = 0;
+        view_.setScale(zoomTarget_, zoomAnchor_);  // 精确落点（含"适应"判定）
+        return;
+    }
+    view_.setScaleFree(std::exp(x), zoomAnchor_);
+}
+
 void App::zoomBy(float factor, PointF anchor) {
     if (!(shown_.preview || shown_.full)) return;
-    view_.zoomAt(factor, anchor);
-    showChrome();
+    float base = zooming_ ? zoomTarget_ : view_.scale();
+    zoomTarget_ = std::clamp(base * factor, view_.minScale(), View::kMaxScale);
+    zoomAnchor_ = anchor;
+    if (!zooming_) zoomLastT_ = nowMs();
+    zooming_ = true;
+    updateChromeZones();
     invalidate();
+}
+
+// 平滑缩回"适应窗口"并回到正中。选一个固定锚点，使缩放到适应倍率时中心正好落在视口中央：
+//   c1 = A - (A - c0)·k = V  =>  A = (V - c0·k) / (1 - k)，k = 适应倍率 / 当前倍率。
+// 已经是适应窗口且居中返回 false（单击不做事）。
+bool App::animateToFit() {
+    if (!(shown_.preview || shown_.full)) return false;
+    SizeF vp = viewportSize();
+    PointF v{vp.w / 2, vp.h / 2}, c0 = view_.center();
+    float s0 = zooming_ ? zoomTarget_ : view_.scale(), s1 = view_.fitScale();
+    bool centered = std::fabs(c0.x - v.x) < 0.5f && std::fabs(c0.y - v.y) < 0.5f;
+    if (std::fabs(s0 / s1 - 1.0f) < 1e-3f) {
+        if (centered && !zooming_) return false;
+        zooming_ = false;  // 只是拖偏了：直接回中
+        view_.toFit();
+        invalidate();
+        return true;
+    }
+    float k = s1 / view_.scale();
+    zoomAnchor_ = {(v.x - c0.x * k) / (1 - k), (v.y - c0.y * k) / (1 - k)};
+    zoomTarget_ = s1;
+    zoomVel_ = 0;
+    if (!zooming_) zoomLastT_ = nowMs();
+    zooming_ = true;
+    invalidate();
+    return true;
 }
 
 void App::toggleFitActual(PointF anchor) {
     if (!(shown_.preview || shown_.full)) return;
+    zooming_ = false;
     if (view_.isFit())
         view_.setScale(1.0f, anchor);
     else
         view_.toFit();
-    showChrome();
+    updateChromeZones();
     invalidate();
 }
 
@@ -605,11 +1566,26 @@ LRESULT App::handle(UINT msg, WPARAM wp, LPARAM lp) {
         case WM_APP_DECODED:
             onDecoded(reinterpret_cast<DecodeResult*>(lp));
             return 0;
+        case WM_APP_THUMB: {
+            std::unique_ptr<ThumbResult> r(reinterpret_cast<ThumbResult*>(lp));
+            ComPtr<ID2D1Bitmap1> bmp;
+            if (r->ok && renderer_.ready() &&
+                SUCCEEDED(renderer_.createBitmap(r->w, r->h, r->w * 4, r->pixels.get(), false, &bmp))) {
+                if (thumbs_.size() > 4000) thumbs_.clear();
+                thumbs_[r->path] = bmp;
+            } else {
+                thumbFailed_[r->path] = true;
+            }
+            if (chromeVisible_) invalidate();
+            return 0;
+        }
         case WM_APP_FOLDER: {
             std::unique_ptr<FolderLoad> r(reinterpret_cast<FolderLoad*>(lp));
             if (r->token != folderToken_) return 0;  // 期间又打开了别的文件
             files_ = std::move(r->list);
             cur_ = r->index;
+            filmCenter_ = float(cur_);
+            clampFilm();
             planDecodes();  // 现在知道邻居了，开始预取
             invalidate();
             return 0;
@@ -625,13 +1601,22 @@ LRESULT App::handle(UINT msg, WPARAM wp, LPARAM lp) {
         case WM_SIZE: {
             UINT w = LOWORD(lp), h = HIWORD(lp);
             if (renderer_.ready() && FAILED(renderer_.resize(w, h))) recoverDevice();
-            view_.setViewport({float(w), float(h)});
+            view_.setViewport(viewportSize());
             invalidate();
             return 0;
         }
         case WM_DPICHANGED:
         case WM_DISPLAYCHANGE: {
             if (msg == WM_DPICHANGED) dpi_ = HIWORD(wp);
+            if (windowed_) {
+                if (msg == WM_DPICHANGED) {
+                    const RECT* sr = reinterpret_cast<const RECT*>(lp);
+                    SetWindowPos(hwnd_, nullptr, sr->left, sr->top, sr->right - sr->left, sr->bottom - sr->top,
+                                 SWP_NOZORDER | SWP_NOACTIVATE);
+                }
+                invalidate();
+                return 0;
+            }
             RECT r = monitorRect(MonitorFromWindow(hwnd_, MONITOR_DEFAULTTONEAREST));
             SetWindowPos(hwnd_, nullptr, r.left, r.top, r.right - r.left, r.bottom - r.top,
                          SWP_NOZORDER | SWP_NOACTIVATE);
@@ -639,57 +1624,138 @@ LRESULT App::handle(UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
 
+        case WM_GETMINMAXINFO: {
+            float k = dpiScale();
+            auto* mmi = reinterpret_cast<MINMAXINFO*>(lp);
+            mmi->ptMinTrackSize = {LONG(480 * k), LONG(320 * k)};
+            return 0;
+        }
+
         case WM_MOUSEMOVE: {
             POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
             PointF p = toPoint(lp);
+            if (!trackingLeave_) {  // 鼠标离开窗口时收到 WM_MOUSELEAVE，把浮层都收起
+                TRACKMOUSEEVENT tme{sizeof(tme), TME_LEAVE, hwnd_, 0};
+                trackingLeave_ = TrackMouseEvent(&tme) != FALSE;
+            }
             if (pt.x != lastMove_.x || pt.y != lastMove_.y) {  // 过滤系统发的"假"移动消息
                 lastMove_ = pt;
-                showChrome();
+                updateChromeZones(true);
             }
             if (mouseDown_ && pressed_ == BtnNone) {
                 int th = GetSystemMetrics(SM_CXDRAG);
                 if (!dragging_ && (std::abs(pt.x - downPt_.x) > th || std::abs(pt.y - downPt_.y) > th)) dragging_ = true;
-                if (dragging_ && view_.canPan()) {
+                if (dragging_ && (shown_.preview || shown_.full)) {
                     view_.panBy(float(pt.x - lastPt_.x), float(pt.y - lastPt_.y));
                     invalidate();
                 }
                 lastPt_ = pt;
             }
-            Button h = chromeVisible_ ? hitButton(p) : BtnNone;
+            Button h = hitButton(p);
             if (h != hover_) {
                 hover_ = h;
                 invalidate();
             }
+            if (filmDown_) {  // 拖胶片条
+                if (!filmDragging_ && std::fabs(p.x - filmDownX_) > float(GetSystemMetrics(SM_CXDRAG)))
+                    filmDragging_ = true;
+                if (filmDragging_) {
+                    filmCenter_ -= (p.x - filmLastX_) / (filmCell() + std::round(4 * dpiScale()));
+                    clampFilm();
+                    invalidate();
+                }
+                filmLastX_ = p.x;
+                updateCursor();
+            }
+            {
+                bool on = overFilm(p) || (filmMagOn_ && p.y >= viewportSize().h - filmBarH() - filmCell());  // 放大后格子更高，往上留一点
+                if (on != filmMagOn_ || (on && p.x != filmMouseX_)) {
+                    filmMagOn_ = on;
+                    if (on) filmMouseX_ = p.x;
+                    if (fadeLastT_ == 0) fadeLastT_ = nowMs();
+                    invalidate();
+                }
+            }
+            if (int th = filmDragging_ ? -1 : hitThumb(p); th != thumbHover_) {
+                thumbHover_ = th;
+                invalidate();
+            }
+            if (mouseDown_) updateCursor();  // 按住时系统不发 WM_SETCURSOR
             return 0;
         }
         case WM_LBUTTONDOWN: {
+            if (overFilm(toPoint(lp))) {  // 胶片条：按住左右拖动翻看；没拖动就是点缩略图（松开时跳过去）
+                filmDown_ = true;
+                filmDragging_ = false;
+                thumbDown_ = hitThumb(toPoint(lp));
+                filmDownX_ = filmLastX_ = toPoint(lp).x;
+                SetCapture(hwnd_);
+                return 0;
+            }
+            if (overPanel(toPoint(lp)) && hitButton(toPoint(lp)) == BtnNone) {  // 点信息卡片 = 关掉它（松开时生效）
+                panelDown_ = true;
+                SetCapture(hwnd_);
+                return 0;
+            }
             SetCapture(hwnd_);
             mouseDown_ = true;
             dragging_ = false;
             downPt_ = lastPt_ = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
-            pressed_ = chromeVisible_ ? hitButton(toPoint(lp)) : BtnNone;
+            pressed_ = hitButton(toPoint(lp));
             if (pressed_ != BtnNone) invalidate();
+            updateCursor();
             return 0;
         }
         case WM_LBUTTONUP: {
+            if (filmDown_) {
+                int t = thumbDown_;
+                bool dragged = filmDragging_;
+                ReleaseCapture();
+                filmDown_ = filmDragging_ = false;
+                thumbDown_ = -1;
+                if (!dragged && t >= 0 && hitThumb(toPoint(lp)) == t && size_t(t) != cur_) {
+                    lastDir_ = size_t(t) > cur_ ? 1 : -1;
+                    transPendingPath_ = files_.path(size_t(t));  // 那张图一出来就从缩略图位置长出来
+                    transPendingRect_ = filmCellRect(t);
+                    goTo(size_t(t));  // 点的那张本来就看得见，胶片条不会动
+                }
+                updateCursor();
+                invalidate();
+                return 0;
+            }
+            if (panelDown_) {
+                panelDown_ = false;
+                ReleaseCapture();
+                if (overPanel(toPoint(lp))) toggleInfo();  // 按下后移出卡片再松开 = 取消
+                updateCursor();
+                return 0;
+            }
             if (!mouseDown_) return 0;
-            mouseDown_ = false;
+            // 先取出状态再 ReleaseCapture：它会同步发 WM_CAPTURECHANGED，把这些状态清掉。
+            Button b = pressed_;
+            bool dragged = dragging_;
             ReleaseCapture();
+            mouseDown_ = dragging_ = false;
+            pressed_ = BtnNone;
             PointF p = toPoint(lp);
-            if (pressed_ != BtnNone) {
-                Button b = pressed_;
-                pressed_ = BtnNone;
+            if (b != BtnNone) {
                 if (hitButton(p) == b) press(b);
                 invalidate();
-            } else if (!dragging_ && !overImage(p) && !(chromeVisible_ && overToolbar(p))) {
+            } else if (!dragged && overImage(p) && animateToFit()) {
+                fitClickTime_ = GetMessageTime();  // 单击放大（或拖偏）的图：平滑回到"适应窗口"
+            } else if (!windowed_ && !dragged && !overImage(p) && !overToolbar(p) && !overPanel(p)) {
                 PostMessageW(hwnd_, WM_CLOSE, 0, 0);  // 点背景关闭（Picasa 习惯）
             }
-            dragging_ = false;
+            updateCursor();
+            updateChromeZones();  // 拖动结束，按鼠标位置恢复浮层
             return 0;
         }
         case WM_LBUTTONDBLCLK: {
             PointF p = toPoint(lp);
-            Button b = chromeVisible_ ? hitButton(p) : BtnNone;
+            if (hitThumb(p) >= 0) return 0;
+            // 第一下刚把图复原成"适应窗口"：这第二下不再当双击（否则又被放大到 100%）
+            if (UINT(GetMessageTime() - fitClickTime_) <= GetDoubleClickTime()) return 0;
+            Button b = hitButton(p);
             if (b != BtnNone)
                 press(b);  // 连点工具条按钮时第二下是双击消息，照样当一次点击
             else if (overImage(p))
@@ -697,12 +1763,24 @@ LRESULT App::handle(UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         case WM_CAPTURECHANGED:
+            panelDown_ = false;
+            thumbDown_ = -1;
+            filmDown_ = filmDragging_ = false;
+            if (mouseDown_ || pressed_ != BtnNone) invalidate();
             mouseDown_ = dragging_ = false;
             pressed_ = BtnNone;
             return 0;
         case WM_MOUSEWHEEL: {
             POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
             ScreenToClient(hwnd_, &pt);
+            if (overPanel({float(pt.x), float(pt.y)})) return 0;
+            if (overFilm({float(pt.x), float(pt.y)})) {  // 胶片条上：左右翻看，不缩放
+                filmCenter_ -= float(GET_WHEEL_DELTA_WPARAM(wp)) / WHEEL_DELTA * 3;
+                clampFilm();
+                thumbHover_ = hitThumb({float(pt.x), float(pt.y)});
+                invalidate();
+                return 0;
+            }
             float notches = float(GET_WHEEL_DELTA_WPARAM(wp)) / WHEEL_DELTA;
             zoomBy(std::pow(2.0f, notches / 3.0f), {float(pt.x), float(pt.y)});
             return 0;
@@ -712,23 +1790,62 @@ LRESULT App::handle(UINT msg, WPARAM wp, LPARAM lp) {
             return TRUE;
         case WM_SETCURSOR:
             if (LOWORD(lp) == HTCLIENT) {
-                POINT pt;
-                GetCursorPos(&pt);
-                ScreenToClient(hwnd_, &pt);
-                bool pan = view_.canPan() && overImage({float(pt.x), float(pt.y)});
-                SetCursor(LoadCursorW(nullptr, pan ? IDC_SIZEALL : IDC_ARROW));
+                updateCursor();
                 return TRUE;
             }
             break;
-        case WM_TIMER:
-            if (wp == kTimerChrome) {
-                POINT pt;
-                GetCursorPos(&pt);
-                ScreenToClient(hwnd_, &pt);
-                if (overToolbar({float(pt.x), float(pt.y)})) return 0;  // 鼠标停在工具条上就不隐藏
-                KillTimer(hwnd_, kTimerChrome);
-                chromeVisible_ = false;
+        case WM_TIMER: {
+            if (wp == kTimerAnim) {
+                auto it = anims_.find(shown_.path);
+                if (it == anims_.end() || it->second->frames.size() < 2) {
+                    KillTimer(hwnd_, kTimerAnim);
+                    return 0;
+                }
+                Anim& a = *it->second;
+                a.index = (a.index + 1) % a.frames.size();
+                UINT d = a.index < a.delays.size() ? a.delays[a.index] : 100;
+                SetTimer(hwnd_, kTimerAnim, d, nullptr);  // 同一个 id 重设 = 改成下一帧的时长
+                invalidate();
+                return 0;
+            }
+            POINT pt;
+            GetCursorPos(&pt);
+            ScreenToClient(hwnd_, &pt);
+            PointF p{float(pt.x), float(pt.y)};
+            if (wp == kTimerIdle) {
+                KillTimer(hwnd_, kTimerIdle);
+                if (filmDown_ || (chromeVisible_ && overToolbar(p) && p.y > viewportSize().h / 2)) {
+                    SetTimer(hwnd_, kTimerIdle, kIdleMs, nullptr);  // 鼠标停在底部条上：不收
+                } else if (chromeVisible_) {
+                    chromeVisible_ = false;
+                    hover_ = hitButton(p);
+                    thumbHover_ = -1;
+                    filmMagOn_ = false;
+                    if (fadeLastT_ == 0) fadeLastT_ = nowMs();
+                    invalidate();
+                    refreshCursorIfInside();
+                }
+                return 0;
+            }
+            if (wp == kTimerTopLeave) {
+                KillTimer(hwnd_, kTimerTopLeave);
+                if (topVisible_ && p.y >= 72 * dpiScale()) {
+                    topVisible_ = false;
+                    hover_ = hitButton(p);
+                    if (fadeLastT_ == 0) fadeLastT_ = nowMs();
+                    invalidate();
+                }
+                return 0;
+            }
+            break;
+        }
+        case WM_MOUSELEAVE:
+            trackingLeave_ = false;
+            if (chromeVisible_ || topVisible_ || hover_ != BtnNone) {
+                chromeVisible_ = topVisible_ = false;
                 hover_ = BtnNone;
+                thumbHover_ = -1;
+                filmMagOn_ = false;
                 invalidate();
             }
             return 0;
@@ -738,21 +1855,38 @@ LRESULT App::handle(UINT msg, WPARAM wp, LPARAM lp) {
             SizeF vp = viewportSize();
             PointF mid{vp.w / 2, vp.h / 2};
             switch (wp) {
-                case VK_ESCAPE: PostMessageW(hwnd_, WM_CLOSE, 0, 0); break;
+                case VK_ESCAPE:  // 面板开着先关面板，再按才关程序
+                    if (infoOpen_) toggleInfo();
+                    else PostMessageW(hwnd_, WM_CLOSE, 0, 0);
+                    break;
+                case 'I': toggleInfo(); break;
+                case VK_RETURN: case VK_F11: toggleWindowed(); break;
                 case VK_LEFT: case VK_PRIOR: case VK_BACK: navigate(-1); break;
                 case VK_RIGHT: case VK_NEXT: case VK_SPACE: navigate(1); break;
                 case VK_HOME: goTo(0); break;
                 case VK_END: if (!files_.empty()) goTo(files_.size() - 1); break;
                 case VK_UP: case VK_OEM_PLUS: case VK_ADD: zoomBy(1.25f, mid); break;
                 case VK_DOWN: case VK_OEM_MINUS: case VK_SUBTRACT: zoomBy(0.8f, mid); break;
-                case '0': case VK_NUMPAD0: view_.toFit(); showChrome(); invalidate(); break;
-                case '1': case VK_NUMPAD1: if (shown_.preview || shown_.full) { view_.setScale(1.0f, mid); showChrome(); invalidate(); } break;
+                case '0': case VK_NUMPAD0: zooming_ = false; view_.toFit(); updateChromeZones(); invalidate(); break;
+                case '1': case VK_NUMPAD1: if (shown_.preview || shown_.full) { zooming_ = false; view_.setScale(1.0f, mid); updateChromeZones(); invalidate(); } break;
                 case VK_OEM_4: press(BtnRotL); break;  // [
                 case VK_OEM_6: press(BtnRotR); break;  // ]
                 case 'R': if (ctrl) press(shift ? BtnRotL : BtnRotR); break;
                 case 'O': if (ctrl) openDialog(); break;
                 case 'W': if (ctrl) PostMessageW(hwnd_, WM_CLOSE, 0, 0); break;
-                case 'B': opaque_ = !opaque_; invalidate(); break;
+                case 'B':
+                    if (shownHasAlpha()) {  // 透明图：切换画布底（不垫 → 深灰 → 浅灰 → 棋盘格），记住
+                        backdrop_ = (backdrop_ + 1) % 4;
+                        DWORD v = DWORD(backdrop_);
+                        RegSetKeyValueW(HKEY_CURRENT_USER, L"Software\\Flick", L"TransparentBackdrop", REG_DWORD, &v,
+                                        sizeof(v));
+                        const wchar_t* names[4] = {L"透明", L"灰底", L"白底", L"棋盘格"};
+                        showToast(std::wstring(L"背景：") + names[backdrop_] + L"（B 切换）");
+                    } else {  // 普通图：窗口背景 半透明 ↔ 不透明（原来的行为）
+                        opaque_ = !opaque_;
+                    }
+                    invalidate();
+                    break;
             }
             return 0;
         }
@@ -768,11 +1902,21 @@ LRESULT App::handle(UINT msg, WPARAM wp, LPARAM lp) {
         }
 
         case WM_CLOSE:
+            if (!closing_ && !windowed_ && (shown_.preview || shown_.full) && !IsIconic(hwnd_)) {
+                if (trans_ != Trans::Close) {  // 先缩小淡出，放完（0.16 秒）再真的关
+                    chromeVisible_ = topVisible_ = infoOpen_ = false;
+                    startTrans(Trans::Close);
+                }
+                return 0;
+            }
             ShowWindow(hwnd_, SW_HIDE);  // 先隐藏，关闭手感是即时的；解码线程退出在后面
             DestroyWindow(hwnd_);
             return 0;
         case WM_DESTROY:
-            KillTimer(hwnd_, kTimerChrome);
+            KillTimer(hwnd_, kTimerIdle);
+            KillTimer(hwnd_, kTimerTopLeave);
+            KillTimer(hwnd_, kTimerAnim);
+            thumbLoader_.stop();
             decoder_.stop();
             PostQuitMessage(0);
             return 0;

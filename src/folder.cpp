@@ -13,7 +13,7 @@ bool FolderList::isImageName(const std::wstring& name) {
     // 交给 WIC 解码；HEIC/AVIF/WebP/JXL 等需要系统里装了对应的编解码扩展。
     static const wchar_t* const kExts[] = {L".jpg", L".jpeg", L".jpe", L".jfif", L".png",  L".bmp",
                                            L".dib", L".gif",  L".tif", L".tiff", L".ico",  L".webp",
-                                           L".heic", L".heif", L".avif", L".jxr", L".wdp", L".jxl"};
+                                           L".heic", L".heif", L".avif", L".jxr", L".wdp", L".jxl", L".svg"};
     size_t dot = name.find_last_of(L'.');
     if (dot == std::wstring::npos) return false;
     const wchar_t* ext = name.c_str() + dot;

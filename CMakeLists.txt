@@ -14,8 +14,20 @@ add_executable(Flick WIN32
   src/decoder.cpp
   src/renderer.cpp
   src/folder.cpp
+  src/filecache.cpp
+  src/thumbs.cpp
+  src/svgicon.cpp
+  src/register.cpp
   src/trace.cpp
   src/res/app.rc)
+
+# app.rc 引用的图标、SVG、清单改了也要重新编资源（windres 不会自动报告这些依赖）
+file(GLOB FLICK_RC_DEPS CONFIGURE_DEPENDS
+  ${CMAKE_SOURCE_DIR}/src/res/app.ico
+  ${CMAKE_SOURCE_DIR}/src/res/app.manifest
+  ${CMAKE_SOURCE_DIR}/src/res/resource.h
+  ${CMAKE_SOURCE_DIR}/src/res/icons/*.svg)
+set_source_files_properties(src/res/app.rc PROPERTIES OBJECT_DEPENDS "${FLICK_RC_DEPS}")
 
 target_compile_definitions(Flick PRIVATE
   UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX
@@ -24,5 +36,5 @@ target_compile_options(Flick PRIVATE -Wall -Wextra)
 # -static：libc++/libunwind 静态链接，产物是单个 exe，只依赖系统 DLL（UCRT 为 Win10 自带）。
 target_link_options(Flick PRIVATE -municode -static $<$<CONFIG:Release>:-s>)
 target_link_libraries(Flick PRIVATE
-  d2d1 d3d11 dxgi dcomp dwrite windowscodecs
-  ole32 shell32 shlwapi user32 uuid)
+  d2d1 d3d11 dxgi dcomp dwmapi dwrite windowscodecs
+  dxguid gdi32 ole32 shell32 shlwapi user32 uuid)
