@@ -1,0 +1,104 @@
+# Flick
+
+单用途 Windows 原生看图器：**打开快、缩放顺、切图快**。C++20 + Win32 + Direct2D + WIC，
+在 Ubuntu 上交叉编译，产物是一个不依赖额外 DLL 的 `Flick.exe`（约 500 KB）。
+
+源码只在 Ubuntu 上开发；Windows 只用来运行和验收。**不用 Wine。**
+
+## 构建（Ubuntu，免 root）
+
+工具链装在用户目录，不碰系统：
+
+```bash
+# llvm-mingw 便携工具链（clang + mingw-w64 头文件/导入库）
+curl -LO https://github.com/mstorsjo/llvm-mingw/releases/download/20261117/llvm-mingw-20261117-ucrt-ubuntu-22.04-x86_64.tar.xz
+tar -xJf llvm-mingw-*.tar.xz -C ~/.local/opt
+ln -sfn ~/.local/opt/llvm-mingw-20261117-ucrt-ubuntu-22.04-x86_64 ~/.local/opt/llvm-mingw
+uv tool install cmake && uv tool install ninja
+```
+
+```bash
+./build.sh          # → build/win-release/Flick.exe，并列出 DLL 依赖
+./build.sh debug    # 带符号
+./build.sh test     # 宿主机编译运行核心逻辑单测（视图几何、LRU），不需要 Windows
+```
+
+## 架构
+
+| 文件 | 职责 |
+|---|---|
+| `src/core/view.h` | 缩放/平移/旋转的纯数学（平台无关，有单测） |
+| `src/core/lru.h` | 按字节预算淘汰的 GPU 位图缓存，当前图钉住不淘汰 |
+| `src/decoder.*` | 2 个后台线程做 WIC 解码；队列整体替换，过期请求直接丢弃 |
+| `src/renderer.*` | D3D11 → DXGI 合成交换链（预乘 alpha）→ DirectComposition → D2D 设备上下文 |
+| `src/folder.*` | 同目录图片枚举，资源管理器同款自然排序（StrCmpLogicalW） |
+| `src/app.*` | 窗口、交互、解码调度、绘制 |
+
+速度策略：
+
+- **首帧**：首图预览在创建 D3D 设备之前就排进解码线程，两者并行。同目录枚举放到后台线程，不挡首帧。
+- **一张图只解一次**：预览只用 JPEG 的 DCT 域缩小（1/2·1/4·1/8，几乎免费），允许比"适应窗口"小 15%，
+  差的部分由 GPU 插值补上；缩不了（如 4K 屏看 1200 万像素照片）就直接解原图，不再"先预览再原图"解两遍。
+  CPU 重采样只在图超过 GPU 纹理上限时才用。
+- **不透明图不做预乘**：JPEG 解成 32bppBGR，D2D 端按忽略 alpha 使用。
+- **上传不占界面线程**：解码线程直接建 D3D11 纹理，UI 线程零拷贝包装成 D2D 位图，大图到达时拖动不卡。
+- **缩放不重解码**：滚轮缩放、拖动、旋转只改变换矩阵，GPU 采样（高质量三次插值，放大 ≥4 倍切最近邻看像素）。
+- **翻页预取**：优先级 = 当前预览 > 前进方向下一张 > 反方向一张 > 当前原图 > 前进方向第二张。
+  位图缓存 640 MB 预算。新图未就绪时继续显示旧图，不黑屏。
+- **EXIF 方向**自动摆正。
+
+## 操作（Picasa 习惯）
+
+| 操作 | 效果 |
+|---|---|
+| ← → / PgUp PgDn / 空格 / 退格 / 鼠标侧键 | 上一张 / 下一张（首尾循环） |
+| Home / End | 第一张 / 最后一张 |
+| 滚轮、↑ ↓、+ − | 以光标（键盘以屏幕中心）为中心缩放；经过 100% 和"适应"时停一下 |
+| 双击图片 | 适应 ↔ 100% |
+| 0 / 1 | 适应 / 100% |
+| 拖动 | 平移（图比屏幕大时） |
+| Ctrl+R / Ctrl+Shift+R / [ ] | 顺时针 / 逆时针旋转（只改显示，不写文件） |
+| 点背景 / Esc / Ctrl+W | 关闭 |
+| B | 背景半透明 ↔ 不透明 |
+| Ctrl+O / 拖入文件 | 打开 |
+
+鼠标一动就显示左上角信息（文件名、序号、尺寸、缩放比）和底部工具条（上一张、左转、适应/1:1、右转、下一张），
+2 秒不动自动隐藏。没有删除、编辑、管理类按钮。
+
+## Windows 上验收
+
+1. 把 `build/win-release/Flick.exe` 拷到 Windows 10/11，任意目录即可，无需安装。
+2. 打开图片：`Flick.exe D:\photos\IMG_0001.jpg`，或在资源管理器里"打开方式"选它。
+3. 计时：先设环境变量再启动，打点写到 `%TEMP%\flick-trace.log`：
+
+   ```bat
+   set FLICK_TRACE=1
+   Flick.exe D:\photos\IMG_0001.jpg
+   ```
+
+   关键行：`FIRST IMAGE FRAME presented at … ms since process start`（含进程加载）、
+   `switch to … in … ms`（翻页延迟）、每张图的 `decode … ms, upload … ms (worker|ui)`、`renderer init … ms`、
+   `folder: N images, … ms`。
+
+### v0.1 验收目标（需实机测）
+
+| 指标 | 目标 |
+|---|---|
+| 本地 JPEG 热启动首帧（从进程创建算起） | ≤ 200 ms |
+| 已预取图片切换 | ≤ 50 ms |
+| 缩放、拖动 | 60 FPS 无掉帧 |
+
+还要逐项看：125%/150%/200% 缩放的显示器、多显示器之间、竖拍 EXIF 照片、中文长文件名、
+PNG 透明图、核显/独显/远程桌面（WARP 回退）。
+
+## v0.1 已知限制
+
+- 无色彩管理（ICC 配置文件不生效，广色域屏上照片会偏艳）。
+- 超过 GPU 最大纹理尺寸（通常 16384）的图按上限缩小显示，暂不分块。
+- GIF 只显示第一帧。
+- HEIC/AVIF/WebP/JXL 依赖系统是否装了对应的 Windows 编解码扩展。
+- 不注册文件关联，需要手动"打开方式"。
+
+## 来源与许可
+
+全部代码按微软公开文档从零编写，见 [docs/CLEAN-ROOM.md](docs/CLEAN-ROOM.md)。
