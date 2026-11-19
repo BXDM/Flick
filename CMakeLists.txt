@@ -16,6 +16,7 @@ add_executable(Flick WIN32
   src/folder.cpp
   src/filecache.cpp
   src/thumbs.cpp
+  src/clipboard.cpp
   src/svgicon.cpp
   src/register.cpp
   src/trace.cpp
@@ -37,4 +38,4 @@ target_compile_options(Flick PRIVATE -Wall -Wextra)
 target_link_options(Flick PRIVATE -municode -static $<$<CONFIG:Release>:-s>)
 target_link_libraries(Flick PRIVATE
   d2d1 d3d11 dxgi dcomp dwmapi dwrite windowscodecs
-  dxguid gdi32 ole32 shell32 shlwapi user32 uuid)
+  dxguid gdi32 imm32 ole32 shell32 shlwapi user32 uuid)

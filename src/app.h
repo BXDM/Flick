@@ -78,6 +78,8 @@ private:
     void updateChromeZones(bool moved = false);
     bool stepFade();  // 推进淡入淡出，返回是否还在动画中
     void toggleInfo();
+    void showContextMenu(POINT screenPt);  // 右键菜单：复制图片 / 复制文件 / 复制路径 / 在文件夹中显示
+    void copyImage();
     // 底部胶片条（缩略图）
     float filmCell() const;
     float filmBarH() const;

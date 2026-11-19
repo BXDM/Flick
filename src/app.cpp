@@ -4,6 +4,7 @@
 #include <shobjidl.h>
 #include <windowsx.h>
 #include <dwmapi.h>
+#include <imm.h>
 
 #include <d2d1effects.h>
 
@@ -14,6 +15,7 @@
 #include <vector>
 #include <thread>
 
+#include "clipboard.h"
 #include "res/resource.h"
 #include "svgicon.h"
 #include "trace.h"
@@ -133,6 +135,8 @@ bool App::createWindow(HINSTANCE inst) {
     if (FAILED(DwmSetWindowAttribute(hwnd_, 20, &dark, sizeof(dark))))
         DwmSetWindowAttribute(hwnd_, 19, &dark, sizeof(dark));
     DragAcceptFiles(hwnd_, TRUE);
+    // 看图不需要输入文字：关掉输入法，否则中文输入法会吞掉 [ ] B I 等快捷键
+    ImmAssociateContextEx(hwnd_, nullptr, 0);
     return true;
 }
 
@@ -161,6 +165,76 @@ SizeF App::viewportSize() const { return clientSize(); }
 bool App::overPanel(PointF p) const {
     return infoOpen_ && p.x >= panelRect_.left && p.x < panelRect_.right && p.y >= panelRect_.top &&
            p.y < panelRect_.bottom;
+}
+
+namespace {
+// 让右键菜单跟随深色主题（uxtheme 未公开的序号 135/136，Win10 1903+ 才有；记事本++ 等都这么用）
+void enableDarkMenus() {
+    static bool done = false;
+    if (done) return;
+    done = true;
+    HMODULE ux = LoadLibraryExW(L"uxtheme.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!ux) return;
+    using SetMode = int(WINAPI*)(int);
+    using Flush = void(WINAPI*)();
+    auto set = reinterpret_cast<SetMode>(reinterpret_cast<void*>(GetProcAddress(ux, MAKEINTRESOURCEA(135))));
+    auto flush = reinterpret_cast<Flush>(reinterpret_cast<void*>(GetProcAddress(ux, MAKEINTRESOURCEA(136))));
+    OSVERSIONINFOW v{};
+    v.dwOSVersionInfoSize = sizeof(v);
+    using RtlGetVersionFn = LONG(WINAPI*)(OSVERSIONINFOW*);
+    auto rtl = reinterpret_cast<RtlGetVersionFn>(
+        reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlGetVersion")));
+    if (!rtl || rtl(&v) != 0 || v.dwBuildNumber < 18362) return;
+    if (set) set(2);  // ForceDark
+    if (flush) flush();
+}
+}  // namespace
+
+void App::copyImage() {
+    if (shown_.path.empty() || FAILED(shown_.error) || !renderer_.ready()) return;
+    ID2D1Bitmap1* bmp = shown_.full.Get();
+    if (auto a = anims_.find(shown_.path); a != anims_.end() && !a->second->frames.empty())
+        bmp = a->second->frames[a->second->index % a->second->frames.size()].Get();  // GIF：复制当前这一帧
+    trace(L"copy image: full=%d", bmp ? 1 : 0);
+    if (!bmp) {  // 原图还在解码（只有缩小的预览）：不拿预览凑数
+        showToast(L"原图还在加载，稍后再复制");
+        return;
+    }
+    SetCursor(LoadCursorW(nullptr, IDC_WAIT));
+    double t0 = nowMs();
+    HRESULT hr = copyImageToClipboard(hwnd_, renderer_.dc(), bmp, view_.turns());
+    trace(L"copy image hr=0x%08lX %.0fms", (unsigned long)hr, nowMs() - t0);
+    updateCursor();
+    if (SUCCEEDED(hr)) {
+        D2D1_SIZE_U s = bmp->GetPixelSize();
+        if (view_.turns() & 1) std::swap(s.width, s.height);
+        showToast(L"已复制图片（" + std::to_wstring(s.width) + L" × " + std::to_wstring(s.height) + L"）");
+    } else {
+        showToast(L"复制失败");
+    }
+}
+
+void App::showContextMenu(POINT pt) {
+    if (shown_.path.empty()) return;
+    enableDarkMenus();
+    enum { CmdCopyImage = 1, CmdCopyFile, CmdCopyPath, CmdShowInFolder };
+    HMENU m = CreatePopupMenu();
+    bool img = !FAILED(shown_.error);
+    AppendMenuW(m, img ? MF_STRING : MF_GRAYED, CmdCopyImage, L"复制图片\tCtrl+C");
+    AppendMenuW(m, MF_STRING, CmdCopyFile, L"复制文件");
+    AppendMenuW(m, MF_STRING, CmdCopyPath, L"复制文件路径\tCtrl+Shift+C");
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(m, MF_STRING, CmdShowInFolder, L"在文件夹中显示");
+    std::wstring path = shown_.path;
+    UINT cmd = UINT(TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY, pt.x, pt.y, 0, hwnd_, nullptr));
+    DestroyMenu(m);
+    switch (cmd) {
+        case CmdCopyImage: copyImage(); break;
+        case CmdCopyFile: showToast(copyFileToClipboard(hwnd_, path) ? L"已复制文件" : L"复制失败"); break;
+        case CmdCopyPath: showToast(copyTextToClipboard(hwnd_, path) ? L"已复制路径" : L"复制失败"); break;
+        case CmdShowInFolder: showInExplorer(path); break;
+    }
+    refreshCursorIfInside();
 }
 
 void App::toggleInfo() {
@@ -1384,8 +1458,29 @@ bool App::stepFade() {
     float m0 = filmMag_;
     filmMag_ = on ? std::min(1.0f, filmMag_ + mr) : std::max(0.0f, filmMag_ - mr);
     bool m = filmMag_ != m0 || filmMag_ != (on ? 1.0f : 0.0f);
-    if (!b && !t && !m) fadeLastT_ = 0;
-    return b || t || m;
+    // 边缘自动滚动：指针停在胶片条左/右两端附近，整排朝那边持续滑动，越靠边越快（放不满一排时 clampFilm 会让它不动）
+    bool sc = false;
+    if (on && !filmDown_) {
+        float k = dpiScale(), st = filmCell() + std::round(4 * k), w = viewportSize().w;
+        float zone = 1.5f * st;  // 两端各约一格半的感应区
+        float depth = filmMouseX_ < zone ? (zone - filmMouseX_) / zone : filmMouseX_ > w - zone ? -(filmMouseX_ - (w - zone)) / zone : 0.0f;
+        if (depth != 0) {
+            float a = std::min(1.0f, std::fabs(depth));
+            float speed = 2.0f + 14.0f * a * a;  // 格/秒：刚进边缘慢慢走，贴到边上快速翻
+            float before = filmCenter_;
+            filmCenter_ -= (depth > 0 ? 1.0f : -1.0f) * speed * dt / 1000.0f;
+            clampFilm();
+            sc = filmCenter_ != before;
+            if (sc) {  // 指针不动但底下的缩略图在换：更新悬停
+                POINT pt;
+                GetCursorPos(&pt);
+                ScreenToClient(hwnd_, &pt);
+                thumbHover_ = hitThumb({float(pt.x), float(pt.y)});
+            }
+        }
+    }
+    if (!b && !t && !m && !sc) fadeLastT_ = 0;
+    return b || t || m || sc;
 }
 
 App::Button App::hitButton(PointF p) const {
@@ -1785,6 +1880,16 @@ LRESULT App::handle(UINT msg, WPARAM wp, LPARAM lp) {
             zoomBy(std::pow(2.0f, notches / 3.0f), {float(pt.x), float(pt.y)});
             return 0;
         }
+        case WM_CONTEXTMENU: {  // 右键松开（或菜单键 / Shift+F10）
+            POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+            if (pt.x == -1 && pt.y == -1) {  // 键盘触发：在窗口中间弹出
+                SizeF c = clientSize();
+                pt = {LONG(c.w / 2), LONG(c.h / 2)};
+                ClientToScreen(hwnd_, &pt);
+            }
+            showContextMenu(pt);
+            return 0;
+        }
         case WM_XBUTTONUP:
             navigate(GET_XBUTTON_WPARAM(wp) == XBUTTON1 ? -1 : 1);
             return TRUE;
@@ -1873,6 +1978,12 @@ LRESULT App::handle(UINT msg, WPARAM wp, LPARAM lp) {
                 case VK_OEM_6: press(BtnRotR); break;  // ]
                 case 'R': if (ctrl) press(shift ? BtnRotL : BtnRotR); break;
                 case 'O': if (ctrl) openDialog(); break;
+                case 'C':
+                    if (ctrl && !shown_.path.empty()) {
+                        if (shift) showToast(copyTextToClipboard(hwnd_, shown_.path) ? L"已复制路径" : L"复制失败");
+                        else copyImage();
+                    }
+                    break;
                 case 'W': if (ctrl) PostMessageW(hwnd_, WM_CLOSE, 0, 0); break;
                 case 'B':
                     if (shownHasAlpha()) {  // 透明图：切换画布底（不垫 → 深灰 → 浅灰 → 棋盘格），记住
