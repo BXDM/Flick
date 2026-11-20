@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstring>
 
+#include "svgicon.h"
 #include "trace.h"
 
 // mingw-w64 的 wincodec.h 没有声明 IWICBitmapSourceTransform，这里按 Windows SDK 公开的 ABI 补上。
@@ -25,6 +26,11 @@ __CRT_UUID_DECL(kt_IWICBitmapSourceTransform, 0x3b16811b, 0x6a43, 0x4ec9, 0xb7, 
                 0x40)
 
 namespace kt {
+
+bool isSvgPath(const std::wstring& p) {
+    return p.size() > 4 && CompareStringOrdinal(p.c_str() + p.size() - 4, 4, L".svg", 4, TRUE) == CSTR_EQUAL;
+}
+
 namespace {
 
 // EXIF Orientation (tag 274)。读不到就当 1（正常）。
@@ -325,10 +331,6 @@ HRESULT decodeGif(IWICImagingFactory* f, IWICBitmapDecoder* dec, UINT count, Dec
     return S_OK;
 }
 
-bool isSvgPath(const std::wstring& p) {
-    return p.size() > 4 && CompareStringOrdinal(p.c_str() + p.size() - 4, 4, L".svg", 4, TRUE) == CSTR_EQUAL;
-}
-
 // SVG：用 Direct2D 的 SVG 渲染器（Win10 1703+）在解码线程上栅格化成位图，之后和普通图片一样显示。
 // 尺寸取 SVG 自身的 width/height（没有就用 viewBox），按比例放大到长边约 1.5 倍屏幕（1024..4096）。
 // 只支持 Direct2D 支持的 SVG 子集（滤镜等高级特性可能画不全）。
@@ -348,32 +350,15 @@ HRESULT decodeSvg(IWICImagingFactory* f, const FileBytes* file, const DecodeRequ
         if (FAILED(r = d2d->CreateWicBitmapRenderTarget(bmp.Get(), &rp, &rt))) return r;
         return rt.As(&dc);
     };
-    auto loadDoc = [&](ID2D1DeviceContext5* dc, D2D1_SIZE_F vp, ComPtr<ID2D1SvgDocument>& doc) {
-        ComPtr<IStream> st;
-        st.Attach(SHCreateMemStream(file->data.get(), UINT(file->size)));
-        return st ? dc->CreateSvgDocument(st.Get(), vp, &doc) : E_OUTOFMEMORY;
-    };
-
     // 先读出 SVG 自己声明的尺寸
     ComPtr<IWICBitmap> probeBmp;
     ComPtr<ID2D1DeviceContext5> probe;
     ComPtr<ID2D1SvgDocument> doc;
-    if (FAILED(hr = makeTarget(1, 1, probeBmp, probe)) || FAILED(hr = loadDoc(probe.Get(), {1, 1}, doc))) return hr;
-    ComPtr<ID2D1SvgElement> root;
-    doc->GetRoot(&root);
-    D2D1_SVG_VIEWBOX vb{};
-    bool hasVb = root && SUCCEEDED(root->GetAttributeValue(L"viewBox", D2D1_SVG_ATTRIBUTE_POD_TYPE_VIEWBOX, &vb,
-                                                           sizeof(vb))) &&
-                 vb.width > 0 && vb.height > 0;
-    float iw = hasVb ? vb.width : 512, ih = hasVb ? vb.height : 512;
-    D2D1_SVG_LENGTH lw{}, lh{};
-    if (root && SUCCEEDED(root->GetAttributeValue(L"width", D2D1_SVG_ATTRIBUTE_POD_TYPE_LENGTH, &lw, sizeof(lw))) &&
-        SUCCEEDED(root->GetAttributeValue(L"height", D2D1_SVG_ATTRIBUTE_POD_TYPE_LENGTH, &lh, sizeof(lh))) &&
-        lw.units == D2D1_SVG_LENGTH_UNITS_NUMBER && lh.units == D2D1_SVG_LENGTH_UNITS_NUMBER && lw.value > 0 &&
-        lh.value > 0) {
-        iw = lw.value;
-        ih = lh.value;
-    }
+    D2D1_SIZE_F isz{};
+    if (FAILED(hr = makeTarget(1, 1, probeBmp, probe)) ||
+        FAILED(hr = loadSvgImage(probe.Get(), file->data.get(), file->size, doc, isz)))
+        return hr;
+    float iw = isz.width, ih = isz.height;
     float target = std::clamp(float(std::max(req.fitW, req.fitH)) * 1.5f, 1024.0f, 4096.0f);
     target = std::min(target, float(std::max(1u, req.maxDim)));
     float sc = target / std::max(iw, ih);
@@ -383,12 +368,9 @@ HRESULT decodeSvg(IWICImagingFactory* f, const FileBytes* file, const DecodeRequ
     ComPtr<ID2D1DeviceContext5> dc;
     doc.Reset();
     // 按 SVG 自己的尺寸建文档，再用变换整体放大到目标尺寸（改根元素宽高的办法 D2D 不认）
-    if (FAILED(hr = makeTarget(ow, oh, bmp, dc)) || FAILED(hr = loadDoc(dc.Get(), {iw, ih}, doc))) return hr;
-    doc->GetRoot(&root);
-    if (root && !hasVb) {  // 没有 viewBox：补一个，保证内容按声明尺寸铺满
-        D2D1_SVG_VIEWBOX v{0, 0, iw, ih};
-        root->SetAttributeValue(L"viewBox", D2D1_SVG_ATTRIBUTE_POD_TYPE_VIEWBOX, &v, sizeof(v));
-    }
+    if (FAILED(hr = makeTarget(ow, oh, bmp, dc)) ||
+        FAILED(hr = loadSvgImage(dc.Get(), file->data.get(), file->size, doc, isz)))
+        return hr;
     dc->BeginDraw();
     dc->Clear(D2D1::ColorF(0, 0, 0, 0));
     dc->SetTransform(D2D1::Matrix3x2F::Scale(float(ow) / iw, float(oh) / ih));

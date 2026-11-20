@@ -72,6 +72,8 @@ struct DecodeResult {
     bool keepPixels = false;  // 上传成纹理后也别释放像素（还要拿来算直方图）
 };
 
+bool isSvgPath(const std::wstring& p);
+
 class Decoder {
 public:
     ~Decoder() { stop(); }

@@ -523,6 +523,10 @@ void App::recoverDevice() {
     thumbAsked_.clear();
     anims_.clear();
     checkerBrush_.Reset();
+    svgDoc_.Reset();
+    svgDocPath_.clear();
+    svgSharp_.Reset();
+    svgSharpValid_ = false;
     blurFx_.Reset();
     stroke_.Reset();
     decoder_.setDevice(nullptr, 0);
@@ -633,6 +637,7 @@ void App::render() {
     bool hasImage = shown_.preview || shown_.full;
     bool fading = stepFade();
     bool transAnim = transState(transExtra_, transImgAlpha_, transBgAlpha_);
+    updateSvgSharp();  // 要在录制画面之前：它会临时切换绘制目标
     bool overlays = !files_.empty() && (bottomAlpha_ > 0 || topAlpha_ > 0 || infoOpen_);
 
     ComPtr<ID2D1CommandList> scene;
@@ -799,17 +804,135 @@ void App::drawImage(ID2D1DeviceContext* dc) {
     if (auto a = anims_.find(shown_.path); a != anims_.end() && !a->second->frames.empty())
         bmp = a->second->frames[a->second->index % a->second->frames.size()].Get();  // GIF：当前帧
     float pixelZoom = img.w * s / float(bmp->GetPixelSize().width);
-    // 放大到 4 倍以上切最近邻，方便看像素；其余用高质量三次插值。
-    auto interp =
-        pixelZoom >= 4.0f ? D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR : D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC;
-
-    PointF c = view_.center();
-    dc->SetTransform(D2D1::Matrix3x2F::Translation(-img.w / 2, -img.h / 2) *
-                     D2D1::Matrix3x2F::Rotation(90.0f * float(view_.turns())) * D2D1::Matrix3x2F::Scale(s, s) *
-                     D2D1::Matrix3x2F::Translation(c.x, c.y) * transExtra_);
+    bool svg = isSvgPath(shown_.path);
+    // 放大到 4 倍以上切最近邻，方便看像素；其余用高质量三次插值。SVG 不看像素：一直平滑，停下后换成矢量清晰层。
+    auto interp = pixelZoom >= 4.0f && !svg ? D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR
+                                            : D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC;
+    D2D1_MATRIX_3X2_F m = imageMatrix();
     D2D1_RECT_F dst = D2D1::RectF(0, 0, img.w, img.h);
-    dc->DrawBitmap(bmp, &dst, transImgAlpha_, interp, nullptr, nullptr);
+    auto drawRaster = [&] {
+        dc->SetTransform(m * transExtra_);
+        dc->DrawBitmap(bmp, &dst, transImgAlpha_, interp, nullptr, nullptr);
+        dc->SetTransform(D2D1::Matrix3x2F::Identity());
+    };
+
+    // 清晰层可用：同一张图、无过渡、缩放和旋转都没变（只差平移）
+    const D2D1_MATRIX_3X2_F& q = svgSharpM_;
+    auto same = [](float a, float b) { return std::fabs(a - b) <= 1e-4f * std::max(1.0f, std::fabs(b)); };
+    if (svg && svgSharpValid_ && svgSharp_ && svgSharpPath_ == shown_.path && trans_ == Trans::None &&
+        same(m._11, q._11) && same(m._12, q._12) && same(m._21, q._21) && same(m._22, q._22)) {
+        float dx = std::round(m._31 - q._31), dy = std::round(m._32 - q._32);
+        D2D1_SIZE_F ss = svgSharp_->GetSize();
+        D2D1_RECT_F sr = D2D1::RectF(dx, dy, dx + ss.width, dy + ss.height);
+        if (dx != 0 || dy != 0) {  // 拖动中：清晰层外新露出的条带先用位图补上
+            SizeF cs = clientSize();
+            const D2D1_RECT_F strips[4] = {
+                D2D1::RectF(0, 0, cs.w, std::max(0.0f, sr.top)),
+                D2D1::RectF(0, std::min(cs.h, sr.bottom), cs.w, cs.h),
+                D2D1::RectF(0, std::max(0.0f, sr.top), std::max(0.0f, sr.left), std::min(cs.h, sr.bottom)),
+                D2D1::RectF(std::min(cs.w, sr.right), std::max(0.0f, sr.top), cs.w, std::min(cs.h, sr.bottom)),
+            };
+            for (const auto& r : strips) {
+                if (r.right <= r.left || r.bottom <= r.top) continue;
+                dc->PushAxisAlignedClip(r, D2D1_ANTIALIAS_MODE_ALIASED);
+                drawRaster();
+                dc->PopAxisAlignedClip();
+            }
+        }
+        dc->DrawBitmap(svgSharp_.Get(), &sr, transImgAlpha_, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, nullptr, nullptr);
+        return;
+    }
+    drawRaster();
+}
+
+D2D1_MATRIX_3X2_F App::imageMatrix() const {
+    SizeF img = view_.image();
+    float s = view_.scale();
+    PointF c = view_.center();
+    return D2D1::Matrix3x2F::Translation(-img.w / 2, -img.h / 2) *
+           D2D1::Matrix3x2F::Rotation(90.0f * float(view_.turns())) * D2D1::Matrix3x2F::Scale(s, s) *
+           D2D1::Matrix3x2F::Translation(c.x, c.y);
+}
+
+bool App::ensureSvgDoc() {
+    if (svgDocPath_ == shown_.path) return svgDoc_ != nullptr;
+    svgDoc_.Reset();
+    svgDocPath_ = shown_.path;
+    ComPtr<ID2D1DeviceContext5> dc5;
+    if (FAILED(renderer_.dc()->QueryInterface(IID_PPV_ARGS(&dc5)))) return false;
+    double t0 = nowMs();
+    HANDLE h = CreateFileW(shown_.path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    LARGE_INTEGER sz{};
+    std::vector<uint8_t> data;
+    bool ok = GetFileSizeEx(h, &sz) && sz.QuadPart > 0 && sz.QuadPart < (LONGLONG(256) << 20);
+    if (ok) {
+        data.resize(size_t(sz.QuadPart));
+        DWORD got = 0;
+        ok = ReadFile(h, data.data(), DWORD(data.size()), &got, nullptr) && got == data.size();
+    }
+    CloseHandle(h);
+    if (!ok) return false;
+    HRESULT hr = loadSvgImage(dc5.Get(), data.data(), data.size(), svgDoc_, svgSize_);
+    if (FAILED(hr)) svgDoc_.Reset();
+    trace(L"svg vector doc %ls in %.1f ms (0x%08lX)", shown_.path.c_str(), nowMs() - t0, static_cast<unsigned long>(hr));
+    return svgDoc_ != nullptr;
+}
+
+void App::updateSvgSharp() {
+    bool hasImage = shown_.preview || shown_.full;
+    // 位图像素已经够用（没放大）就不需要矢量；动起来时先用位图，停下再画
+    if (!hasImage || FAILED(shown_.error) || !isSvgPath(shown_.path) || view_.scale() <= 1.01f) {
+        svgSharpValid_ = false;
+        if (!isSvgPath(shown_.path)) {  // 换到别的格式：释放显存和文档
+            svgSharp_.Reset();
+            svgDoc_.Reset();
+            svgDocPath_.clear();
+        }
+        return;
+    }
+    if (zooming_ || dragging_ || trans_ != Trans::None) return;
+    D2D1_MATRIX_3X2_F m = imageMatrix();
+    SizeF cs = clientSize();
+    UINT w = UINT(std::max(1.0f, cs.w)), h = UINT(std::max(1.0f, cs.h));
+    if (svgSharpValid_ && svgSharpPath_ == shown_.path && memcmp(&m, &svgSharpM_, sizeof(m)) == 0 && svgSharp_ &&
+        svgSharp_->GetPixelSize().width == w && svgSharp_->GetPixelSize().height == h)
+        return;
+    svgSharpValid_ = false;
+    if (!ensureSvgDoc()) return;
+    auto* dc = renderer_.dc();
+    ComPtr<ID2D1DeviceContext5> dc5;
+    if (FAILED(dc->QueryInterface(IID_PPV_ARGS(&dc5)))) return;
+    if (!svgSharp_ || svgSharp_->GetPixelSize().width != w || svgSharp_->GetPixelSize().height != h) {
+        svgSharp_.Reset();
+        auto props = D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_TARGET,
+                                             D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
+        if (FAILED(dc->CreateBitmap(D2D1::SizeU(w, h), nullptr, 0, props, &svgSharp_))) return;
+    }
+    double t0 = nowMs();
+    SizeF img = view_.image();
+    dc->SetTarget(svgSharp_.Get());
+    dc->BeginDraw();
+    dc->Clear(D2D1::ColorF(0, 0, 0, 0));
+    dc->SetTransform(m);
+    dc->PushAxisAlignedClip(D2D1::RectF(0, 0, img.w, img.h), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);  // 不画出图像框外
+    dc->SetTransform(D2D1::Matrix3x2F::Scale(img.w / svgSize_.width, img.h / svgSize_.height) * m);
+    dc5->DrawSvgDocument(svgDoc_.Get());
+    dc->PopAxisAlignedClip();
     dc->SetTransform(D2D1::Matrix3x2F::Identity());
+    HRESULT hr = dc->EndDraw();
+    dc->SetTarget(renderer_.target());
+    if (FAILED(hr)) {
+        trace(L"svg sharp layer FAILED 0x%08lX", static_cast<unsigned long>(hr));
+        return;
+    }
+    svgSharpValid_ = true;
+    svgSharpPath_ = shown_.path;
+    svgSharpM_ = m;
+    trace(L"svg sharp layer %ux%u at %.0f%% (svg %.0fx%.0f, image %.0fx%.0f, m %.3f %.3f / %.1f %.1f) in %.1f ms", w, h,
+          view_.scale() * 100, svgSize_.width, svgSize_.height, img.w, img.h, m._11, m._12, m._31, m._32,
+          nowMs() - t0);
 }
 
 bool App::shownHasAlpha() const {
@@ -1832,6 +1955,7 @@ LRESULT App::handle(UINT msg, WPARAM wp, LPARAM lp) {
             ReleaseCapture();
             mouseDown_ = dragging_ = false;
             pressed_ = BtnNone;
+            if (dragged) invalidate();  // 拖完重画一帧：SVG 要按新位置补画清晰层
             PointF p = toPoint(lp);
             if (b != BtnNone) {
                 if (hitButton(p) == b) press(b);

@@ -4,6 +4,7 @@
 #include <wincodec.h>
 
 #include <algorithm>
+#include <climits>
 #include <cmath>
 #include <cstring>
 #include <string>
@@ -27,6 +28,39 @@ ComPtr<ID2D1SvgDocument> loadSvg(ID2D1DeviceContext5* dc, std::string_view svg, 
     ComPtr<ID2D1SvgDocument> doc;
     if (!st || FAILED(dc->CreateSvgDocument(st.Get(), D2D1::SizeF(256, 256), &doc))) return nullptr;
     return doc;
+}
+
+HRESULT loadSvgImage(ID2D1DeviceContext5* dc, const void* data, size_t size, ComPtr<ID2D1SvgDocument>& doc,
+                     D2D1_SIZE_F& intrinsic) {
+    doc.Reset();
+    if (!dc || !data || size == 0 || size > UINT_MAX) return E_INVALIDARG;
+    ComPtr<IStream> st;
+    st.Attach(SHCreateMemStream(static_cast<const BYTE*>(data), UINT(size)));
+    if (!st) return E_OUTOFMEMORY;
+    HRESULT hr = dc->CreateSvgDocument(st.Get(), D2D1::SizeF(1, 1), &doc);
+    if (FAILED(hr)) return hr;
+    ComPtr<ID2D1SvgElement> root;
+    doc->GetRoot(&root);
+    D2D1_SVG_VIEWBOX vb{};
+    bool hasVb = root &&
+                 SUCCEEDED(root->GetAttributeValue(L"viewBox", D2D1_SVG_ATTRIBUTE_POD_TYPE_VIEWBOX, &vb, sizeof(vb))) &&
+                 vb.width > 0 && vb.height > 0;
+    float iw = hasVb ? vb.width : 512, ih = hasVb ? vb.height : 512;
+    D2D1_SVG_LENGTH lw{}, lh{};
+    if (root && SUCCEEDED(root->GetAttributeValue(L"width", D2D1_SVG_ATTRIBUTE_POD_TYPE_LENGTH, &lw, sizeof(lw))) &&
+        SUCCEEDED(root->GetAttributeValue(L"height", D2D1_SVG_ATTRIBUTE_POD_TYPE_LENGTH, &lh, sizeof(lh))) &&
+        lw.units == D2D1_SVG_LENGTH_UNITS_NUMBER && lh.units == D2D1_SVG_LENGTH_UNITS_NUMBER && lw.value > 0 &&
+        lh.value > 0) {
+        iw = lw.value;
+        ih = lh.value;
+    }
+    if (FAILED(hr = doc->SetViewportSize(D2D1::SizeF(iw, ih)))) return hr;
+    if (root && !hasVb) {  // 没有 viewBox：补一个，保证内容按声明尺寸铺满
+        D2D1_SVG_VIEWBOX v{0, 0, iw, ih};
+        root->SetAttributeValue(L"viewBox", D2D1_SVG_ATTRIBUTE_POD_TYPE_VIEWBOX, &v, sizeof(v));
+    }
+    intrinsic = D2D1::SizeF(iw, ih);
+    return S_OK;
 }
 
 void drawSvg(ID2D1DeviceContext5* dc, ID2D1SvgDocument* doc, D2D1_RECT_F r) {

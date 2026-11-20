@@ -59,6 +59,9 @@ private:
 
     void render();
     void drawImage(ID2D1DeviceContext* dc);
+    D2D1_MATRIX_3X2_F imageMatrix() const;  // 图像逻辑坐标 → 视口（不含过渡动画）
+    bool ensureSvgDoc();                    // 当前图是 SVG：在界面线程建好矢量文档（第一次放大时才读文件）
+    void updateSvgSharp();                  // 静止且放大超过栅格分辨率时，按当前视图重画清晰层
     void drawBackdrop(ID2D1DeviceContext* dc, D2D1_RECT_F r, float alpha);
     void showToast(const std::wstring& text);  // 屏幕上方中间短暂浮出一句提示
     bool shownHasAlpha() const;
@@ -176,6 +179,15 @@ private:
     std::wstring toastText_;
     double toastStart_ = 0;
     ComPtr<ID2D1BitmapBrush1> checkerBrush_;
+    // SVG 矢量放大：平时显示解码线程栅格化的位图；放大到超过它的分辨率、且停下来（不在缩放动画/拖动/过渡中）时，
+    // 按当前视图把矢量直接画进一张视口大小的"清晰层"盖上去。拖动时清晰层跟着平移，新露出来的边缘先用位图补，松手再重画。
+    ComPtr<ID2D1SvgDocument> svgDoc_;
+    std::wstring svgDocPath_;  // svgDoc_ 对应的文件（加载失败也记下，不反复读）
+    D2D1_SIZE_F svgSize_{};    // SVG 固有尺寸（文档用户坐标）
+    ComPtr<ID2D1Bitmap1> svgSharp_;
+    std::wstring svgSharpPath_;
+    D2D1_MATRIX_3X2_F svgSharpM_{};  // 画清晰层时的 imageMatrix()
+    bool svgSharpValid_ = false;
     bool windowed_ = false;  // 回车切换：false=全屏无边框，true=带标题栏的普通窗口
     RECT windowRect_{};      // 上次窗口模式的位置大小
     Button hover_ = BtnNone, pressed_ = BtnNone;
