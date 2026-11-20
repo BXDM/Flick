@@ -3,6 +3,20 @@
 
 #define IDI_APP 1
 
+// 图片文件类型图标（tools/filetype_icons.cpp 生成，方案 B），注册文件关联时用 "Flick.exe",-ID 引用
+#define IDI_FT_JPG 101
+#define IDI_FT_PNG 102
+#define IDI_FT_GIF 103
+#define IDI_FT_SVG 104
+#define IDI_FT_WEBP 105
+#define IDI_FT_HEIC 106
+#define IDI_FT_AVIF 107
+#define IDI_FT_TIFF 108
+#define IDI_FT_BMP 109
+#define IDI_FT_ICO 110
+#define IDI_FT_JXL 111
+#define IDI_FT_JXR 112
+
 // Phosphor Icons v2.1.1（MIT，见 icons/LICENSE-phosphor.txt）
 #define IDR_SVG_HAND_PALM_FILL 201
 #define IDR_SVG_HAND_PALM_LINE 202

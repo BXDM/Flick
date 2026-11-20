@@ -7,6 +7,8 @@
 
 #include <string>
 
+#include "res/resource.h"
+
 namespace kt {
 namespace {
 
@@ -14,8 +16,18 @@ const wchar_t kAppName[] = L"Flick";
 const wchar_t kCapabilities[] = L"Software\\Flick\\Capabilities";
 const wchar_t* const kExts[] = {L".jpg", L".jpeg", L".jpe", L".jfif", L".png",  L".bmp",  L".dib",  L".gif", L".tif",
                                 L".tiff", L".ico", L".webp", L".heic", L".heif", L".avif", L".jxr", L".wdp", L".jxl", L".svg"};
-// 系统里找不到原来的图标时用的通用图片图标（与系统 jpegfile 相同）
-const wchar_t kFallbackIcon[] = L"%SystemRoot%\\System32\\imageres.dll,-72";
+// 每个扩展名用哪个类型图标（resource.h 里 IDI_FT_*）
+int iconIdFor(const std::wstring& ext) {
+    static const struct { const wchar_t* ext; int id; } map[] = {
+        {L".jpg", IDI_FT_JPG},   {L".jpeg", IDI_FT_JPG},  {L".jpe", IDI_FT_JPG},  {L".jfif", IDI_FT_JPG},
+        {L".png", IDI_FT_PNG},   {L".gif", IDI_FT_GIF},   {L".svg", IDI_FT_SVG},  {L".webp", IDI_FT_WEBP},
+        {L".heic", IDI_FT_HEIC}, {L".heif", IDI_FT_HEIC}, {L".avif", IDI_FT_AVIF}, {L".tif", IDI_FT_TIFF},
+        {L".tiff", IDI_FT_TIFF}, {L".bmp", IDI_FT_BMP},   {L".dib", IDI_FT_BMP},  {L".ico", IDI_FT_ICO},
+        {L".jxl", IDI_FT_JXL},   {L".jxr", IDI_FT_JXR},   {L".wdp", IDI_FT_JXR}};
+    for (auto& m : map)
+        if (ext == m.ext) return m.id;
+    return IDI_FT_JPG;
+}
 
 std::wstring exePath() {
     std::wstring p(MAX_PATH, L'\0');
@@ -48,21 +60,11 @@ std::wstring getString(HKEY root, const std::wstring& key, const wchar_t* name) 
     return v;
 }
 
-// 沿用系统给这个扩展名配的图标：HKLM\Software\Classes\.ext 的默认 ProgID → 它的 DefaultIcon。
-std::wstring systemIconFor(const wchar_t* ext) {
-    std::wstring progId = getString(HKEY_LOCAL_MACHINE, std::wstring(L"Software\\Classes\\") + ext, nullptr);
-    if (!progId.empty()) {
-        std::wstring icon = getString(HKEY_LOCAL_MACHINE, L"Software\\Classes\\" + progId + L"\\DefaultIcon", nullptr);
-        if (!icon.empty() && icon != L"%1") return icon;
-    }
-    return kFallbackIcon;
-}
-
 std::wstring progIdFor(const wchar_t* ext) { return std::wstring(L"Flick") + ext; }  // 如 Flick.jpg
 
 }  // namespace
 
-int registerApp() {
+int registerApp(bool quiet) {
     const HKEY cu = HKEY_CURRENT_USER;
     const std::wstring classes = L"Software\\Classes\\";
     std::wstring exe = exePath();
@@ -88,7 +90,8 @@ int registerApp() {
         std::wstring sysProg = getString(HKEY_LOCAL_MACHINE, classes + ext, nullptr);
         std::wstring typeName = sysProg.empty() ? std::wstring() : getString(HKEY_LOCAL_MACHINE, classes + sysProg, nullptr);
         ok &= setString(cu, pk, nullptr, typeName.empty() ? std::wstring(ext + 1) + L" 图片" : typeName);
-        ok &= setString(cu, pk + L"\\DefaultIcon", nullptr, systemIconFor(ext), REG_EXPAND_SZ);  // 文件图标沿用系统
+        // 文件图标：Flick 自带的类型图标（负数 = 按资源 ID 取，不受图标在 exe 里的排序影响）
+        ok &= setString(cu, pk + L"\\DefaultIcon", nullptr, L"\"" + exe + L"\",-" + std::to_wstring(iconIdFor(ext)));
         ok &= setString(cu, pk + L"\\shell\\open\\command", nullptr, command);
         ok &= setString(cu, classes + ext + L"\\OpenWithProgids", progId.c_str(), L"");
         ok &= setString(cu, app + L"\\SupportedTypes", ext, L"");
@@ -96,6 +99,7 @@ int registerApp() {
     }
     SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
 
+    if (quiet) return ok ? 0 : 1;
     if (!ok) {
         MessageBoxW(nullptr, L"注册时有部分注册表项写入失败。", kAppName, MB_ICONWARNING);
         return 1;
@@ -110,7 +114,7 @@ int registerApp() {
     return 0;
 }
 
-int unregisterApp() {
+int unregisterApp(bool quiet) {
     const HKEY cu = HKEY_CURRENT_USER;
     const std::wstring classes = L"Software\\Classes\\";
     RegDeleteTreeW(cu, (classes + L"Applications\\Flick.exe").c_str());
@@ -122,7 +126,7 @@ int unregisterApp() {
         RegDeleteKeyValueW(cu, (classes + ext + L"\\OpenWithProgids").c_str(), progId.c_str());
     }
     SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
-    MessageBoxW(nullptr, L"已撤销 Flick 的文件关联注册。", kAppName, MB_ICONINFORMATION);
+    if (!quiet) MessageBoxW(nullptr, L"已撤销 Flick 的文件关联注册。", kAppName, MB_ICONINFORMATION);
     return 0;
 }
 

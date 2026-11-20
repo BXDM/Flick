@@ -2084,8 +2084,9 @@ LRESULT App::handle(UINT msg, WPARAM wp, LPARAM lp) {
             SizeF vp = viewportSize();
             PointF mid{vp.w / 2, vp.h / 2};
             switch (wp) {
-                case VK_ESCAPE:  // 面板开着先关面板，再按才关程序
+                case VK_ESCAPE:  // 一层层退：先关信息卡片，全屏时回到窗口模式，窗口模式下才关程序
                     if (infoOpen_) toggleInfo();
+                    else if (!windowed_) toggleWindowed();
                     else PostMessageW(hwnd_, WM_CLOSE, 0, 0);
                     break;
                 case 'I': toggleInfo(); break;

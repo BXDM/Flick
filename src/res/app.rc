@@ -3,6 +3,20 @@
 
 IDI_APP ICON "app.ico"
 
+// 图片文件类型图标
+IDI_FT_JPG   ICON "filetypes/ft_jpg.ico"
+IDI_FT_PNG   ICON "filetypes/ft_png.ico"
+IDI_FT_GIF   ICON "filetypes/ft_gif.ico"
+IDI_FT_SVG   ICON "filetypes/ft_svg.ico"
+IDI_FT_WEBP  ICON "filetypes/ft_webp.ico"
+IDI_FT_HEIC  ICON "filetypes/ft_heic.ico"
+IDI_FT_AVIF  ICON "filetypes/ft_avif.ico"
+IDI_FT_TIFF  ICON "filetypes/ft_tiff.ico"
+IDI_FT_BMP   ICON "filetypes/ft_bmp.ico"
+IDI_FT_ICO   ICON "filetypes/ft_ico.ico"
+IDI_FT_JXL   ICON "filetypes/ft_jxl.ico"
+IDI_FT_JXR   ICON "filetypes/ft_jxr.ico"
+
 // Phosphor Icons v2.1.1 (MIT) - icons/LICENSE-phosphor.txt
 IDR_SVG_HAND_PALM_FILL  RCDATA "icons/hand-palm-fill.svg"
 IDR_SVG_HAND_PALM_LINE  RCDATA "icons/hand-palm.svg"

@@ -27,7 +27,8 @@ file(GLOB FLICK_RC_DEPS CONFIGURE_DEPENDS
   ${CMAKE_SOURCE_DIR}/src/res/app.ico
   ${CMAKE_SOURCE_DIR}/src/res/app.manifest
   ${CMAKE_SOURCE_DIR}/src/res/resource.h
-  ${CMAKE_SOURCE_DIR}/src/res/icons/*.svg)
+  ${CMAKE_SOURCE_DIR}/src/res/icons/*.svg
+  ${CMAKE_SOURCE_DIR}/src/res/filetypes/*.ico)
 set_source_files_properties(src/res/app.rc PROPERTIES OBJECT_DEPENDS "${FLICK_RC_DEPS}")
 
 target_compile_definitions(Flick PRIVATE
