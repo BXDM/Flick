@@ -17,6 +17,7 @@ public:
     bool empty() const { return names_.empty(); }
     std::wstring path(size_t i) const { return dir_ + L'\\' + names_[i]; }
     const std::wstring& name(size_t i) const { return names_[i]; }
+    void remove(size_t i) { names_.erase(names_.begin() + std::ptrdiff_t(i)); }
 
     static bool isImageName(const std::wstring& name);
 

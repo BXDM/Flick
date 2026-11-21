@@ -30,6 +30,7 @@ IDR_SVG_ROTATE_CW       RCDATA "icons/arrow-clockwise.svg"
 IDR_SVG_ROTATE_CCW      RCDATA "icons/arrow-counter-clockwise.svg"
 IDR_SVG_FIT             RCDATA "icons/frame-corners.svg"
 IDR_SVG_INFO            RCDATA "icons/info.svg"
+IDR_SVG_TRASH           RCDATA "icons/trash.svg"
 
 1 RT_MANIFEST "app.manifest"
 

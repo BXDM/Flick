@@ -30,3 +30,4 @@
 #define IDR_SVG_ROTATE_CCW 214
 #define IDR_SVG_FIT 215
 #define IDR_SVG_INFO 216
+#define IDR_SVG_TRASH 217

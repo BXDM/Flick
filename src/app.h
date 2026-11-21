@@ -2,6 +2,7 @@
 
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 
 #include "common.h"
 #include "core/lru.h"
@@ -19,8 +20,8 @@ public:
     int run(HINSTANCE inst, const std::wstring& initialPath);
 
 private:
-    // BtnPrev..BtnInfo 是底部工具条；BtnCapMin.. 是全屏时右上角的窗口按钮（最小化 / 还原成窗口 / 关闭）
-    enum Button { BtnNone = -1, BtnPrev, BtnNext, BtnRotL, BtnFit, BtnRotR, BtnInfo, BtnCount,
+    // BtnPrev..BtnDelete 是底部工具条（删除放最后、红色）；BtnCapMin.. 是全屏时右上角的窗口按钮（最小化 / 还原成窗口 / 关闭）
+    enum Button { BtnNone = -1, BtnPrev, BtnNext, BtnRotL, BtnFit, BtnRotR, BtnInfo, BtnDelete, BtnCount,
                   BtnCapMin = BtnCount, BtnCapRestore, BtnCapClose };
 
     struct CacheKey {
@@ -83,6 +84,9 @@ private:
     void toggleInfo();
     void showContextMenu(POINT screenPt);  // 右键菜单：复制图片 / 复制文件 / 复制路径 / 在文件夹中显示
     void copyImage();
+    // 删除当前图片（工具条红色按钮 / Delete 键），不弹确认，直接删本地文件并跳到下一张。
+    // permanent = Shift+Delete 永久删除；否则移到回收站（网络盘没有回收站，只能永久删除）
+    void deleteCurrent(bool permanent);
     // 底部胶片条（缩略图）
     float filmCell() const;
     float filmBarH() const;
@@ -195,6 +199,8 @@ private:
     POINT downPt_{}, lastPt_{}, lastMove_{-1, -1};
 
     uint64_t folderToken_ = 0;
+    bool folderPending_ = false;                // 同目录还在后台枚举
+    std::unordered_set<std::wstring> deleted_;  // 本次打开后删掉的文件：后台枚举结果里要剔掉
 
     // 平滑缩放
     bool zooming_ = false;

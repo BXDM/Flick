@@ -34,6 +34,9 @@ constexpr UINT_PTR kTimerAnim = 3;  // GIF 动画逐帧
 constexpr int kDecodeThreads = 2;
 const wchar_t kClass[] = L"FlickViewer";
 const wchar_t kAppName[] = L"Flick";
+// 工具条删除按钮的红色（深色毛玻璃上也醒目）
+const char kDeleteRedHex[] = "#FF5A52";
+constexpr UINT32 kDeleteRed = 0xFF5A52;
 
 RECT monitorRect(HMONITOR m) {
     MONITORINFO mi{};
@@ -237,6 +240,72 @@ void App::showContextMenu(POINT pt) {
     refreshCursorIfInside();
 }
 
+void App::deleteCurrent(bool permanent) {
+    if (files_.empty()) return;
+    std::wstring path = currentPath();
+    // 刚翻页、新图还没出来时屏幕上仍是上一张：不能删一张用户还没看到的图
+    if (shown_.path != path) {
+        showToast(L"图片还在加载，稍后再删除");
+        return;
+    }
+    // 网络盘没有回收站，"移到回收站"实际也是永久删除
+    bool forever = permanent || network_;
+    size_t idx = files_.size();
+    for (size_t i = 0; i < files_.size(); ++i)
+        if (files_.path(i) == path) { idx = i; break; }
+    if (idx == files_.size()) return;
+
+    bool ok;
+    if (permanent) {
+        ok = DeleteFileW(path.c_str()) != 0;
+    } else {
+        std::wstring from = path;
+        from.push_back(L'\0');  // SHFileOperation 要双 \0 结尾
+        SHFILEOPSTRUCTW op{};
+        op.hwnd = hwnd_;
+        op.wFunc = FO_DELETE;
+        op.pFrom = from.c_str();
+        op.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI;
+        ok = SHFileOperationW(&op) == 0 && !op.fAnyOperationsAborted;
+    }
+    ok = ok && GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES;
+    trace(L"delete %ls (%ls): %ls", path.c_str(), permanent ? L"permanent" : L"recycle", ok ? L"ok" : L"failed");
+    if (!ok) {
+        showToast(L"删除失败（文件可能被占用或没有权限）");
+        return;
+    }
+
+    // 清掉这张图的所有缓存
+    cache_.erase({path, Level::Preview});
+    cache_.erase({path, Level::Full});
+    failed_.erase(path);
+    imageSize_.erase(path);
+    anims_.erase(path);
+    info_.erase(path);
+    thumbs_.erase(path);
+    thumbFailed_.erase(path);
+    if (svgDocPath_ == path) { svgDoc_.Reset(); svgDocPath_.clear(); }
+    if (svgSharpPath_ == path) { svgSharp_.Reset(); svgSharpPath_.clear(); svgSharpValid_ = false; }
+    if (transPendingPath_ == path) transPendingPath_.clear();
+    deleted_.insert(path);
+
+    files_.remove(idx);
+    if (files_.empty()) {
+        if (folderPending_) {  // 同目录还没枚举完：清空画面，等结果回来再显示下一张
+            shown_ = Shown{};
+            invalidate();
+        } else {
+            PostMessageW(hwnd_, WM_CLOSE, 0, 0);  // 删完了最后一张
+        }
+        return;
+    }
+    // 落到被删那张后面的一张（删的是最后一张则回到第一张，和翻页一样首尾循环）
+    lastDir_ = 1;
+    goTo(idx < files_.size() ? idx : 0);
+    clampFilm();
+    showToast(forever ? L"已永久删除" : L"已移到回收站");
+}
+
 void App::toggleInfo() {
     infoOpen_ = !infoOpen_;
     invalidate();
@@ -287,6 +356,8 @@ std::wstring App::currentPath() const { return files_.empty() ? std::wstring() :
 void App::openFile(const std::wstring& path) {
     network_ = isNetworkPath(path);
     files_.setSingle(path);
+    deleted_.clear();
+    folderPending_ = true;
     goTo(0);
     uint64_t token = ++folderToken_;
     HWND hwnd = hwnd_;
@@ -557,8 +628,10 @@ void App::ensureResources() {
         ComPtr<ID2D1DeviceContext5> dc5;
         if (SUCCEEDED(dc->QueryInterface(IID_PPV_ARGS(&dc5)))) {  // Win10 1703+；更老的系统退回 MDL2 字形
             const int ids[BtnCount] = {IDR_SVG_CARET_LEFT, IDR_SVG_CARET_RIGHT, IDR_SVG_ROTATE_CCW,
-                                       IDR_SVG_FIT,        IDR_SVG_ROTATE_CW,   IDR_SVG_INFO};
-            for (int i = 0; i < BtnCount; ++i) toolbarSvg_[i] = loadSvg(dc5.Get(), resourceText(ids[i]), "#FFFFFF");
+                                       IDR_SVG_FIT,        IDR_SVG_ROTATE_CW,   IDR_SVG_INFO,
+                                       IDR_SVG_TRASH};
+            for (int i = 0; i < BtnCount; ++i)
+                toolbarSvg_[i] = loadSvg(dc5.Get(), resourceText(ids[i]), i == BtnDelete ? kDeleteRedHex : "#FFFFFF");
         }
         ComPtr<ID2D1Factory> f;
         dc->GetFactory(&f);
@@ -1313,8 +1386,16 @@ void App::drawToolbar(ID2D1DeviceContext* dc) {
     for (int i = 0; i < BtnCount; ++i) {
         const D2D1_RECT_F& r = btn[i];
         if (i == BtnInfo && infoOpen_) highlight(r, 0.16f);  // 面板开着：按钮保持按下的样子
-        if (i == hover_) highlight(r, i == pressed_ ? 0.20f : 0.10f);
-        brush_->SetColor(D2D1::ColorF(1, 1, 1, 1));
+        if (i == BtnDelete && i == hover_) {  // 删除键悬停：红底提示这是危险操作
+            float in = std::round(3 * k);
+            brush_->SetColor(D2D1::ColorF(kDeleteRed, i == pressed_ ? 0.36f : 0.22f));
+            dc->FillRoundedRectangle(
+                D2D1::RoundedRect(D2D1::RectF(r.left + in, r.top + in, r.right - in, r.bottom - in), rad - 1, rad - 1),
+                brush_.Get());
+        } else if (i == hover_) {
+            highlight(r, i == pressed_ ? 0.20f : 0.10f);
+        }
+        brush_->SetColor(i == BtnDelete ? D2D1::ColorF(kDeleteRed) : D2D1::ColorF(1, 1, 1, 1));
         if (i == BtnFit && view_.isFit() && view_.fitScale() < 1.0f) {  // 当前是适应 -> 按钮切到 1:1
             if (labelFont_) dc->DrawTextW(L"1:1", 3, labelFont_.Get(), r, brush_.Get());
             continue;
@@ -1331,8 +1412,9 @@ void App::drawToolbar(ID2D1DeviceContext* dc) {
         wchar_t g = i == BtnPrev   ? kGlyphPrev
                     : i == BtnNext ? kGlyphNext
                     : i == BtnFit  ? kGlyphFit
-                    : i == BtnInfo ? wchar_t(0xE946)  // MDL2 Info
-                                   : kGlyphRotate;
+                    : i == BtnInfo ? wchar_t(0xE946)    // MDL2 Info
+                    : i == BtnDelete ? wchar_t(0xE74D)  // MDL2 Delete
+                                     : kGlyphRotate;
         if (i == BtnRotL) dc->SetTransform(D2D1::Matrix3x2F::Scale(-1, 1, c));
         if (iconFont_) dc->DrawTextW(&g, 1, iconFont_.Get(), r, brush_.Get());
         dc->SetTransform(D2D1::Matrix3x2F::Identity());
@@ -1651,6 +1733,7 @@ void App::press(Button b) {
         case BtnCapRestore: hover_ = BtnNone; toggleWindowed(); return;
         case BtnCapClose: PostMessageW(hwnd_, WM_CLOSE, 0, 0); return;
         case BtnInfo: toggleInfo(); return;
+        case BtnDelete: deleteCurrent(GetKeyState(VK_SHIFT) < 0); return;
         default: return;
     }
     invalidate();
@@ -1800,8 +1883,25 @@ LRESULT App::handle(UINT msg, WPARAM wp, LPARAM lp) {
         case WM_APP_FOLDER: {
             std::unique_ptr<FolderLoad> r(reinterpret_cast<FolderLoad*>(lp));
             if (r->token != folderToken_) return 0;  // 期间又打开了别的文件
+            folderPending_ = false;
             files_ = std::move(r->list);
             cur_ = r->index;
+            if (!deleted_.empty()) {  // 枚举期间删掉的文件剔掉；当前张被删了就落到它后面那张
+                for (size_t i = files_.size(); i-- > 0;)
+                    if (deleted_.count(files_.path(i))) {
+                        files_.remove(i);
+                        if (i < cur_) --cur_;
+                    }
+                if (files_.empty()) {
+                    PostMessageW(hwnd_, WM_CLOSE, 0, 0);
+                    return 0;
+                }
+                cur_ %= files_.size();
+                filmCenter_ = float(cur_);
+                clampFilm();
+                goTo(cur_);
+                return 0;
+            }
             filmCenter_ = float(cur_);
             clampFilm();
             planDecodes();  // 现在知道邻居了，开始预取
@@ -2110,6 +2210,7 @@ LRESULT App::handle(UINT msg, WPARAM wp, LPARAM lp) {
                     }
                     break;
                 case 'W': if (ctrl) PostMessageW(hwnd_, WM_CLOSE, 0, 0); break;
+                case VK_DELETE: deleteCurrent(shift); break;
                 case 'B':
                     if (shownHasAlpha()) {  // 透明图：切换画布底（不垫 → 深灰 → 浅灰 → 棋盘格），记住
                         backdrop_ = (backdrop_ + 1) % 4;
