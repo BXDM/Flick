@@ -34,6 +34,9 @@ constexpr UINT_PTR kTimerAnim = 3;  // GIF 动画逐帧
 // 缩略图因主图优先而暂停的兜底时长：当前图迟迟出不来（网络断了、文件坏了）也别让胶片条一直空着
 constexpr UINT_PTR kTimerThumbResume = 4;
 constexpr UINT kThumbResumeMs = 5000;
+// 鼠标在胶片条某张缩略图上停留这么久，就当"可能要点它"，后台先读先解（扫过去的不算）
+constexpr UINT_PTR kTimerHoverPrefetch = 5;
+constexpr UINT kHoverPrefetchMs = 120;
 constexpr int kDecodeThreads = 2;
 const wchar_t kClass[] = L"FlickViewer";
 const wchar_t kAppName[] = L"Flick";
@@ -84,7 +87,8 @@ int App::run(HINSTANCE inst, const std::wstring& initialPath) {
     }
     if (!createWindow(inst)) return 1;
     decoder_.start(hwnd_, WM_APP_DECODED, kDecodeThreads);
-    thumbLoader_.start(hwnd_, WM_APP_THUMB, 2);
+    // 4 个线程：缩略图现在只读文件头 256 KB / 读本地缓存，瓶颈是网络往返延迟而不是带宽，多几个并行填得快
+    thumbLoader_.start(hwnd_, WM_APP_THUMB, 4);
 
     // 首图预览先排进解码线程，和下面的 D3D/D2D 初始化并行。
     SizeF vp = viewportSize();
@@ -396,6 +400,7 @@ void App::openDialog() {
 void App::goTo(size_t index) {
     if (files_.empty()) return;
     cur_ = index % files_.size();
+    hoverWant_.clear();  // 点的就是它（已成当前图），或者换图了：悬停预取作废，等鼠标再停下来重新算
     ensureFilmVisible();
     navStart_ = nowMs();
     SetWindowTextW(hwnd_, (files_.name(cur_) + L" - " + kAppName).c_str());
@@ -404,6 +409,9 @@ void App::goTo(size_t index) {
     pauseThumbsForCurrent();
     invalidate();
 }
+
+// 胶片条上悬停的那张变了：重新计时，停够 kHoverPrefetchMs 才去预取（见 WM_TIMER）
+void App::onThumbHover() { SetTimer(hwnd_, kTimerHoverPrefetch, kHoverPrefetchMs, nullptr); }
 
 // 主图优先：当前图的原图还没就绪时，缩略图线程不派发新任务（网络盘上带宽全给当前那张原片）。
 void App::pauseThumbsForCurrent() {
@@ -437,8 +445,7 @@ void App::planDecodes() {
     long n = long(files_.size());
     std::vector<DecodeRequest> reqs;
 
-    auto want = [&](long offset, Level lv, bool background) {
-        std::wstring p = files_.path(size_t(((long(cur_) + offset) % n + n) % n));
+    auto wantPath = [&](const std::wstring& p, Level lv, bool background) {
         auto inf = info_.find(p);
         bool needAnim = lv == Level::Preview && inf != info_.end() && inf->second->frames > 1 && !anims_.count(p);
         if (failed_.count(p) || (cache_.contains({p, Level::Full}) && !needAnim)) return;
@@ -449,8 +456,16 @@ void App::planDecodes() {
         r.background = background;
         reqs.push_back(std::move(r));
     };
+    auto want = [&](long offset, Level lv, bool background) {
+        wantPath(files_.path(size_t(((long(cur_) + offset) % n + n) % n)), lv, background);
+    };
     want(0, Level::Preview, false);
     want(0, Level::Full, false);
+    // 鼠标停在胶片条某张上：很可能马上要点它，排在邻居前面（仍是后台，当前图做完才开工）
+    if (!hoverWant_.empty() && hoverWant_ != currentPath()) {
+        wantPath(hoverWant_, Level::Preview, true);
+        wantPath(hoverWant_, Level::Full, true);
+    }
     if (n > 1) want(lastDir_, Level::Preview, true);
     if (n > 2) want(-lastDir_, Level::Preview, true);
     if (n > 1) want(lastDir_, Level::Full, true);
@@ -2017,6 +2032,7 @@ LRESULT App::handle(UINT msg, WPARAM wp, LPARAM lp) {
             }
             if (int th = filmDragging_ ? -1 : hitThumb(p); th != thumbHover_) {
                 thumbHover_ = th;
+                onThumbHover();
                 invalidate();
             }
             if (mouseDown_) updateCursor();  // 按住时系统不发 WM_SETCURSOR
@@ -2118,6 +2134,7 @@ LRESULT App::handle(UINT msg, WPARAM wp, LPARAM lp) {
                 filmCenter_ -= float(GET_WHEEL_DELTA_WPARAM(wp)) / WHEEL_DELTA * 3;
                 clampFilm();
                 thumbHover_ = hitThumb({float(pt.x), float(pt.y)});
+                onThumbHover();
                 invalidate();
                 return 0;
             }
@@ -2148,6 +2165,17 @@ LRESULT App::handle(UINT msg, WPARAM wp, LPARAM lp) {
             if (wp == kTimerThumbResume) {
                 KillTimer(hwnd_, kTimerThumbResume);
                 thumbLoader_.setPaused(false);
+                return 0;
+            }
+            if (wp == kTimerHoverPrefetch) {
+                KillTimer(hwnd_, kTimerHoverPrefetch);
+                std::wstring want;
+                if (thumbHover_ >= 0 && size_t(thumbHover_) < files_.size() && size_t(thumbHover_) != cur_)
+                    want = files_.path(size_t(thumbHover_));
+                if (want != hoverWant_) {  // 移开了就撤掉，换了一张就换成新的
+                    hoverWant_ = want;
+                    planDecodes();
+                }
                 return 0;
             }
             if (wp == kTimerAnim) {

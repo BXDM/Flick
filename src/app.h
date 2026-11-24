@@ -54,6 +54,8 @@ private:
 
     void planDecodes();
     void pauseThumbsForCurrent();  // 当前图原图没就绪就暂停缩略图派发，就绪/失败后恢复
+    void onThumbHover();           // 胶片条悬停对象变了：停留片刻后把它作为后台任务预取
+    std::wstring hoverWant_;       // 正在为悬停预取的那张（空 = 没有）
     void onDecoded(DecodeResult* r);
     void syncShown();
     void restartAnim();  // 当前图是动图就从第 0 帧开始播

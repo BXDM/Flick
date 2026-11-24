@@ -404,6 +404,13 @@ void trimThumbCache() {
     }
 }
 
+// 暂停期间能不能做：本地盘的、或网络盘但本地已有缓存的，不占网络带宽，可以做
+bool freeOfNetwork(const std::wstring& path, UINT size) {
+    if (!isNetworkPath(path)) return true;
+    std::wstring f;
+    return thumbCacheFile(path, size, f) && GetFileAttributesW(f.c_str()) != INVALID_FILE_ATTRIBUTES;
+}
+
 // 网络盘：先查本地缓存，没有再现做（内嵌预览 / 外壳），做好写回缓存。本地盘不缓存（外壳自己有缓存，内嵌预览也够快）。
 bool makeThumb(const std::wstring& path, UINT size, ThumbResult& out) {
     std::wstring cacheFile;
@@ -444,6 +451,7 @@ void ThumbLoader::setQueue(std::vector<std::wstring> paths, UINT size) {
         std::lock_guard<std::mutex> lk(mu_);
         size_ = size;
         queue_.clear();
+        held_.clear();  // 整张待办换新：还要的都在新表里
         for (auto& p : paths)
             if (std::find(inflight_.begin(), inflight_.end(), p) == inflight_.end()) queue_.push_back(std::move(p));
     }
@@ -455,6 +463,10 @@ void ThumbLoader::setPaused(bool paused) {
         std::lock_guard<std::mutex> lk(mu_);
         if (paused_ == paused) return;
         paused_ = paused;
+        if (!paused) {  // 扣下的放回队首（它们本来就排在前面）
+            queue_.insert(queue_.begin(), held_.begin(), held_.end());
+            held_.clear();
+        }
     }
     cv_.notify_all();
 }
@@ -464,14 +476,24 @@ void ThumbLoader::worker() {
     for (;;) {
         std::wstring path;
         UINT size;
+        bool paused;
         {
             std::unique_lock<std::mutex> lk(mu_);
-            cv_.wait(lk, [&] { return quit_ || (!paused_ && !queue_.empty()); });
+            cv_.wait(lk, [&] { return quit_ || !queue_.empty(); });
             if (quit_) break;
             path = std::move(queue_.front());
             queue_.pop_front();
             inflight_.push_back(path);
             size = size_;
+            paused = paused_;
+        }
+        // 主图优先期间：要走网络现做的先扣下，接着看下一张（缓存命中的、本地盘的照常做）
+        if (paused && !freeOfNetwork(path, size)) {
+            std::lock_guard<std::mutex> lk(mu_);
+            inflight_.erase(std::find(inflight_.begin(), inflight_.end(), path));
+            if (paused_) held_.push_back(std::move(path));
+            else queue_.push_front(std::move(path));  // 检查的这一下已经恢复了
+            continue;
         }
         auto r = std::make_unique<ThumbResult>();
         r->path = path;
