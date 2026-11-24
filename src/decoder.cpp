@@ -484,12 +484,6 @@ HRESULT decode(IWICImagingFactory* f, FileCache& files, const DecodeRequest& req
     }
     out.level = (req.level == Level::Full || !reduced) ? Level::Full : Level::Preview;
 
-    if (orient > 1) {
-        ComPtr<IWICBitmapFlipRotator> rot;
-        if (FAILED(hr = f->CreateBitmapFlipRotator(&rot))) return hr;
-        if (FAILED(hr = rot->Initialize(src.Get(), orientationTransform(orient)))) return hr;
-        rot.As(&src);
-    }
     // 不透明图（JPEG 等）转 32bppBGR，省掉逐像素预乘；D2D 端按"忽略 alpha"使用。
     ComPtr<IWICFormatConverter> conv;
     if (FAILED(hr = f->CreateFormatConverter(&conv))) return hr;
@@ -497,8 +491,22 @@ HRESULT decode(IWICImagingFactory* f, FileCache& files, const DecodeRequest& req
                           WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeMedianCut);
     if (FAILED(hr)) return hr;
 
+    ComPtr<IWICBitmapSource> px;
+    conv.As(&px);
+
+    if (orient > 1) {
+        // 旋转 90°/270° 时 FlipRotator 按列向上游要像素。直接接在 JPEG 解码器后面，每取一列 JPEG 都得从头
+        // 重解一遍：竖拍的 4000 万像素原片要解几千遍，等于卡死（解码线程一个个被占住，之后什么图都出不来）。
+        // 所以先按行顺序整张解进内存，再在内存里转（预览走 DCT 缩小时本来就已在内存里，这一步很便宜）。
+        ComPtr<IWICBitmap> mem;
+        if (FAILED(hr = f->CreateBitmapFromSource(px.Get(), WICBitmapCacheOnLoad, &mem))) return hr;
+        ComPtr<IWICBitmapFlipRotator> rot;
+        if (FAILED(hr = f->CreateBitmapFlipRotator(&rot))) return hr;
+        if (FAILED(hr = rot->Initialize(mem.Get(), orientationTransform(orient)))) return hr;
+        rot.As(&px);
+    }
     UINT ow = 0, oh = 0;
-    conv->GetSize(&ow, &oh);
+    px->GetSize(&ow, &oh);
     size_t bytes = size_t(ow) * 4 * oh;
     if (bytes > UINT_MAX) return E_OUTOFMEMORY;
     out.pixels.reset(new (std::nothrow) uint8_t[bytes]);  // 不清零，省掉几十毫秒
@@ -506,7 +514,7 @@ HRESULT decode(IWICImagingFactory* f, FileCache& files, const DecodeRequest& req
     out.w = ow;
     out.h = oh;
     out.stride = ow * 4;
-    hr = conv->CopyPixels(nullptr, out.stride, UINT(bytes), out.pixels.get());
+    hr = px->CopyPixels(nullptr, out.stride, UINT(bytes), out.pixels.get());
     if (SUCCEEDED(hr) && out.info) computeHistogram(out.pixels.get(), ow, oh, out.stride, out.opaque, *out.info);
     return hr;
 }
