@@ -53,6 +53,7 @@ private:
     std::wstring currentPath() const;
 
     void planDecodes();
+    void pauseThumbsForCurrent();  // 当前图原图没就绪就暂停缩略图派发，就绪/失败后恢复
     void onDecoded(DecodeResult* r);
     void syncShown();
     void restartAnim();  // 当前图是动图就从第 0 帧开始播

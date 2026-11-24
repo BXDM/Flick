@@ -35,6 +35,8 @@ private:
     void worker();
 
     HWND hwnd_ = nullptr;
+    // 暂停：不再派发新任务（已在做的做完）。当前大图还在读/解码时暂停，网络带宽先给主图。
+    void setPaused(bool paused);
     UINT msg_ = 0;
     UINT size_ = 128;
     std::vector<std::thread> threads_;
@@ -46,3 +48,4 @@ private:
 };
 
 }  // namespace kt
+    bool paused_ = false;

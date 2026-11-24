@@ -33,6 +33,8 @@ struct DecodeRequest {
     UINT fitW = 0, fitH = 0;  // 屏幕尺寸（已摆正方向下）
     UINT maxDim = 16384;      // GPU 最大纹理边长
     bool gifAll = false;      // 内部用：GIF 第二遍，解出全部帧
+    // 后台任务（邻居的预读）：只有在没有前台任务（当前图）正在解码时才开始，不跟当前图抢网络带宽和 CPU
+    bool background = false;
 };
 
 // 信息面板用：在解码线程顺手算好，不占界面线程。
@@ -89,8 +91,10 @@ private:
         std::wstring path;
         Level level;
         std::shared_ptr<std::atomic<bool>> cancel;  // 翻走了、不再需要时置位，读文件中途放弃
+        bool background = false;
     };
     void worker();
+    bool canStartLocked() const;  // 队首能不能开工：后台任务要等前台任务全部做完
     void reader();
     bool isInflightLocked(const DecodeRequest& r) const;
 

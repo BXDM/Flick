@@ -87,7 +87,7 @@ void ThumbLoader::worker() {
         UINT size;
         {
             std::unique_lock<std::mutex> lk(mu_);
-            cv_.wait(lk, [&] { return quit_ || !queue_.empty(); });
+            cv_.wait(lk, [&] { return quit_ || (!paused_ && !queue_.empty()); });
             if (quit_) break;
             path = std::move(queue_.front());
             queue_.pop_front();
@@ -110,3 +110,12 @@ void ThumbLoader::worker() {
 }
 
 }  // namespace kt
+void ThumbLoader::setPaused(bool paused) {
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (paused_ == paused) return;
+        paused_ = paused;
+    }
+    cv_.notify_all();
+}
+

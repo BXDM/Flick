@@ -454,11 +454,12 @@ HRESULT decode(IWICImagingFactory* f, FileCache& files, const DecodeRequest& req
     UINT sw = w, sh = h;
     bool reduced = false;
 
-    // 预览只用 DCT 域缩小（几乎免费），不做 CPU 重采样：允许比"适应窗口"尺寸小 15%，
-    // 差的部分由 GPU 高质量插值补上，原图随后会替换它。缩不了就直接出原图，不再解两遍。
+    // 预览 = 把完整原片在 DCT 域按 1/2、1/4、1/8 缩小（几乎免费），不做 CPU 重采样。
+    // 必须不小于"适应窗口"的显示尺寸：适应窗口时只缩不放，和原图逐像素一致，不会先糊后清；
+    // 放大到超过它的分辨率才用原图。缩不到这个尺寸就直接出原图，不再解两遍。
     if (req.level == Level::Preview) {
         double s = std::min({1.0, double(fitW) / w, double(fitH) / h});
-        UINT minW = std::max(1u, UINT(w * s * 0.85)), minH = std::max(1u, UINT(h * s * 0.85));
+        UINT minW = std::max(1u, UINT(std::ceil(w * s))), minH = std::max(1u, UINT(std::ceil(h * s)));
         if (auto r = fastReduce(f, frame.Get(), w, h, minW, minH)) {
             src = r;
             src->GetSize(&sw, &sh);
@@ -490,7 +491,6 @@ HRESULT decode(IWICImagingFactory* f, FileCache& files, const DecodeRequest& req
     hr = conv->Initialize(src.Get(), out.opaque ? GUID_WICPixelFormat32bppBGR : GUID_WICPixelFormat32bppPBGRA,
                           WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeMedianCut);
     if (FAILED(hr)) return hr;
-
     ComPtr<IWICBitmapSource> px;
     conv.As(&px);
 
@@ -505,6 +505,7 @@ HRESULT decode(IWICImagingFactory* f, FileCache& files, const DecodeRequest& req
         if (FAILED(hr = rot->Initialize(mem.Get(), orientationTransform(orient)))) return hr;
         rot.As(&px);
     }
+
     UINT ow = 0, oh = 0;
     px->GetSize(&ow, &oh);
     size_t bytes = size_t(ow) * 4 * oh;
@@ -668,6 +669,15 @@ bool Decoder::isInflightLocked(const DecodeRequest& r) const {
     });
 }
 
+// 队列按优先级排好（前台在前）。队首是后台任务时，说明前台已经全部派出去了；
+// 但只要还有前台任务在解码（多半在读网络上的十几 MB 原片），后台就先等着，把带宽全给当前图。
+bool Decoder::canStartLocked() const {
+    if (queue_.empty()) return false;
+    if (!queue_.front().background) return true;
+    return std::none_of(inflight_.begin(), inflight_.end(),
+                        [](const Inflight& i) { return !i.background && !i.cancel->load(); });
+}
+
 void Decoder::setQueue(std::vector<DecodeRequest> reqs) {
     {
         std::lock_guard<std::mutex> lk(mu_);
@@ -692,12 +702,12 @@ void Decoder::worker() {
         std::shared_ptr<std::atomic<bool>> cancel;
         {
             std::unique_lock<std::mutex> lk(mu_);
-            cv_.wait(lk, [&] { return quit_ || !queue_.empty(); });
+            cv_.wait(lk, [&] { return quit_ || canStartLocked(); });
             if (quit_) break;
             req = std::move(queue_.front());
             queue_.pop_front();
             cancel = std::make_shared<std::atomic<bool>>(false);
-            inflight_.push_back({req.path, req.level, cancel});
+            inflight_.push_back({req.path, req.level, cancel, req.background});
         }
 
         auto res = std::make_unique<DecodeResult>();

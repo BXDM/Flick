@@ -31,6 +31,9 @@ constexpr UINT kIdleMs = 2000;
 constexpr UINT_PTR kTimerTopLeave = 2;  // 鼠标离开顶部后多久顶部一行淡出
 constexpr UINT kTopLeaveMs = 700;
 constexpr UINT_PTR kTimerAnim = 3;  // GIF 动画逐帧
+// 缩略图因主图优先而暂停的兜底时长：当前图迟迟出不来（网络断了、文件坏了）也别让胶片条一直空着
+constexpr UINT_PTR kTimerThumbResume = 4;
+constexpr UINT kThumbResumeMs = 5000;
 constexpr int kDecodeThreads = 2;
 const wchar_t kClass[] = L"FlickViewer";
 const wchar_t kAppName[] = L"Flick";
@@ -398,7 +401,17 @@ void App::goTo(size_t index) {
     SetWindowTextW(hwnd_, (files_.name(cur_) + L" - " + kAppName).c_str());
     syncShown();
     planDecodes();
+    pauseThumbsForCurrent();
     invalidate();
+}
+
+// 主图优先：当前图的原图还没就绪时，缩略图线程不派发新任务（网络盘上带宽全给当前那张原片）。
+void App::pauseThumbsForCurrent() {
+    std::wstring p = currentPath();
+    bool ready = p.empty() || failed_.count(p) || cache_.contains({p, Level::Full});
+    thumbLoader_.setPaused(!ready);
+    if (ready) KillTimer(hwnd_, kTimerThumbResume);
+    else SetTimer(hwnd_, kTimerThumbResume, kThumbResumeMs, nullptr);
 }
 
 void App::navigate(int delta) {
@@ -412,8 +425,11 @@ void App::navigate(int delta) {
 // 解码调度 / 缓存
 // ============================================================================
 
-// 优先级：当前预览 > 前进方向下一张预览 > 反方向一张预览 > 当前原图 > 前进方向第二张预览。
-// 原图排在邻居预览之后：适应窗口时预览就够清晰，翻页速度更重要。
+// 优先级（主图优先，不拿画质换速度）：
+//   P0 前台：当前图的适应窗口版（完整原片在 DCT 域缩小，不小于显示尺寸）> 当前图原图
+//   P1 后台：前进方向下一张 > 反方向一张（先适应窗口版、再原图）。前台还在解码时后台不开工，
+//            网络盘上当前那张十几 MB 的原片独占带宽；翻过去时邻居多半已经就绪
+// 缩略图（P2）另有线程，当前图原图出来之前暂停派发，见 pauseThumbsForCurrent()。
 void App::planDecodes() {
     if (files_.empty() || !renderer_.ready()) return;
     SizeF vp = viewportSize();
@@ -421,7 +437,7 @@ void App::planDecodes() {
     long n = long(files_.size());
     std::vector<DecodeRequest> reqs;
 
-    auto want = [&](long offset, Level lv) {
+    auto want = [&](long offset, Level lv, bool background) {
         std::wstring p = files_.path(size_t(((long(cur_) + offset) % n + n) % n));
         auto inf = info_.find(p);
         bool needAnim = lv == Level::Preview && inf != info_.end() && inf->second->frames > 1 && !anims_.count(p);
@@ -429,13 +445,16 @@ void App::planDecodes() {
         if (lv == Level::Preview && cache_.contains({p, Level::Preview}) && !needAnim) return;
         for (const auto& r : reqs)
             if (r.level == lv && r.path == p) return;
-        reqs.push_back({p, lv, pw, ph, fm});
+        DecodeRequest r{p, lv, pw, ph, fm};
+        r.background = background;
+        reqs.push_back(std::move(r));
     };
-    want(0, Level::Preview);
-    if (n > 1) want(lastDir_, Level::Preview);
-    if (n > 2) want(-lastDir_, Level::Preview);
-    want(0, Level::Full);
-    if (n > 3) want(2 * lastDir_, Level::Preview);
+    want(0, Level::Preview, false);
+    want(0, Level::Full, false);
+    if (n > 1) want(lastDir_, Level::Preview, true);
+    if (n > 2) want(-lastDir_, Level::Preview, true);
+    if (n > 1) want(lastDir_, Level::Full, true);
+    if (n > 2) want(-lastDir_, Level::Full, true);
     decoder_.setQueue(std::move(reqs));
 
     // 网络盘：解码只做前后一两张（占显存），文件字节沿翻页方向多读几张（只占内存），翻到时不用再等网络。
@@ -469,6 +488,7 @@ void App::onDecoded(DecodeResult* raw) {
         failed_[r->path] = r->hr;
         if (isCurrent) {
             syncShown();
+            pauseThumbsForCurrent();
             invalidate();
         }
         return;
@@ -531,6 +551,7 @@ void App::onDecoded(DecodeResult* raw) {
     cache_.put({r->path, r->level}, bmp, size_t(r->w) * r->h * 4, [&](const CacheKey& k) { return k.path == cur; });
     if (isCurrent) {
         syncShown();
+        if (r->level == Level::Full) pauseThumbsForCurrent();  // 当前图原图到了：缩略图恢复
         invalidate();
     }
 }
@@ -2124,6 +2145,11 @@ LRESULT App::handle(UINT msg, WPARAM wp, LPARAM lp) {
             }
             break;
         case WM_TIMER: {
+            if (wp == kTimerThumbResume) {
+                KillTimer(hwnd_, kTimerThumbResume);
+                thumbLoader_.setPaused(false);
+                return 0;
+            }
             if (wp == kTimerAnim) {
                 auto it = anims_.find(shown_.path);
                 if (it == anims_.end() || it->second->frames.size() < 2) {
