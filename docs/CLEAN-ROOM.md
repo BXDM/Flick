@@ -14,13 +14,16 @@
 - 使用 Windows 系统 API、系统组件和系统字体。
 - 依赖许可宽松（MIT/BSD/Apache/zlib）的第三方库：作为独立依赖引入，保留其许可证文件，
   并在本文件下方登记。
+- 使用许可宽松（MIT/ISC/Apache）的开源图标库的原始 SVG 文件：原样放进 `src/res/icons/`，
+  附带其许可证文件，固定版本，并在本文件下方登记。只用一套图标库，保持风格统一。
 
 ## 不要做
 
 - 不复制、不改写、不逐段"翻译" GPL/LGPL/AGPL 项目的源码（例如 FlyPhotos、Minimal Image Viewer），
   也不要开着它们的源码对照着写。
 - 不复制 MIT 等宽松许可项目的代码片段进本仓库。要用就整库作为依赖引入，按上一节登记。
-- 不使用其他软件的图标、图片、界面资源文件。工具条图标都是用 Direct2D 几何路径现画的。
+- 不使用其他**软件**的图标、图片、界面资源文件（从别的程序里提取的图标、截图等）。
+  图标只来自上面登记的开源图标库，或自己绘制（如 `tools/icon_tool.cpp` 生成的软件图标、`tools/filetype_icons.cpp` 生成的文件类型图标）。
 - 不使用 "Picasa" 等商标作为产品名或界面文字。
 
 ## 补缺的系统声明
@@ -36,4 +39,13 @@
 
 ## 第三方依赖登记
 
-（目前没有。）
+| 名称 | 版本 | 许可 | 用途 | 位置 |
+|---|---|---|---|---|
+| [Phosphor Icons](https://github.com/phosphor-icons/core) | 2.1.1（npm `@phosphor-icons/core`） | MIT | 光标（张开手 / 握拳 / 指向手）、工具条图标、软件图标中的图片图形 | `src/res/icons/*.svg`，许可证 `src/res/icons/LICENSE-phosphor.txt` |
+
+SVG 以 RCDATA 资源嵌进 exe，运行时用 Direct2D SVG 渲染（`src/svgicon.cpp`）。
+软件图标 `src/res/app.ico` 由 `tools/icon_tool.cpp` 矢量绘制生成：造型和配色参考用户在 Flaticon 上选定的一枚
+"图片上传"图标，去掉了上传角标、改成横向卡片后重新绘制（不含原图文件）。
+Flaticon 免费图标要求署名，**待补：原图标链接与作者**，补齐后写进本表和程序"关于"信息。
+
+文件类型图标不自带：`--register` 时沿用系统给各扩展名配的图标（`imageres.dll` 里的系统资源，按引用使用，不复制）。

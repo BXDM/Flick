@@ -28,6 +28,7 @@ public:
     HRESULT wrapTexture(ID3D11Texture2D* tex, bool opaque, ID2D1Bitmap1** out);  // 零拷贝
 
     ID2D1DeviceContext* dc() const { return dc_.Get(); }
+    ID2D1Bitmap1* target() const { return target_.Get(); }  // 交换链后台缓冲（录完命令列表后切回来）
     IDWriteFactory* dwrite() const { return dwrite_.Get(); }
     UINT maxBitmapSize() const { return maxBitmap_; }
     bool ready() const { return dc_ != nullptr; }

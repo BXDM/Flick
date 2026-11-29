@@ -1,4 +1,36 @@
 #include <windows.h>
+#include "resource.h"
+
+IDI_APP ICON "app.ico"
+
+// 图片文件类型图标
+IDI_FT_JPG   ICON "filetypes/ft_jpg.ico"
+IDI_FT_PNG   ICON "filetypes/ft_png.ico"
+IDI_FT_GIF   ICON "filetypes/ft_gif.ico"
+IDI_FT_SVG   ICON "filetypes/ft_svg.ico"
+IDI_FT_WEBP  ICON "filetypes/ft_webp.ico"
+IDI_FT_HEIC  ICON "filetypes/ft_heic.ico"
+IDI_FT_AVIF  ICON "filetypes/ft_avif.ico"
+IDI_FT_TIFF  ICON "filetypes/ft_tiff.ico"
+IDI_FT_BMP   ICON "filetypes/ft_bmp.ico"
+IDI_FT_ICO   ICON "filetypes/ft_ico.ico"
+IDI_FT_JXL   ICON "filetypes/ft_jxl.ico"
+IDI_FT_JXR   ICON "filetypes/ft_jxr.ico"
+
+// Phosphor Icons v2.1.1 (MIT) - icons/LICENSE-phosphor.txt
+IDR_SVG_HAND_PALM_FILL  RCDATA "icons/hand-palm-fill.svg"
+IDR_SVG_HAND_PALM_LINE  RCDATA "icons/hand-palm.svg"
+IDR_SVG_HAND_GRAB_FILL  RCDATA "icons/hand-grabbing-fill.svg"
+IDR_SVG_HAND_GRAB_LINE  RCDATA "icons/hand-grabbing.svg"
+IDR_SVG_HAND_POINT_FILL RCDATA "icons/hand-pointing-fill.svg"
+IDR_SVG_HAND_POINT_LINE RCDATA "icons/hand-pointing.svg"
+IDR_SVG_CARET_LEFT      RCDATA "icons/caret-left.svg"
+IDR_SVG_CARET_RIGHT     RCDATA "icons/caret-right.svg"
+IDR_SVG_ROTATE_CW       RCDATA "icons/arrow-clockwise.svg"
+IDR_SVG_ROTATE_CCW      RCDATA "icons/arrow-counter-clockwise.svg"
+IDR_SVG_FIT             RCDATA "icons/frame-corners.svg"
+IDR_SVG_INFO            RCDATA "icons/info.svg"
+IDR_SVG_TRASH           RCDATA "icons/trash.svg"
 
 1 RT_MANIFEST "app.manifest"
 
