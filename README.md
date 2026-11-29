@@ -36,6 +36,8 @@ uv tool install cmake && uv tool install ninja
 | `src/folder.*` | 同目录图片枚举，资源管理器同款自然排序（StrCmpLogicalW） |
 | `src/app.*` | 窗口、交互、解码调度、绘制 |
 | `src/svgicon.*` | Phosphor SVG 图标渲染（工具条、手形光标），Direct2D SVG，任意 DPI 矢量 |
+| `src/entry.*` | exe 与 dll 共用入口；`src/main.cpp` = exe，`src/dllmain.cpp` = Python 版导出函数 |
+| `python/flick.pyw` | Python 启动器（ctypes 加载 Flick.dll） |
 | `src/register.*` | `--register` / `--unregister`：文件关联（只写 HKCU） |
 | `src/res/icons/` | Phosphor Icons 2.1.1 原始 SVG（MIT） |
 | `tools/icon_tool.cpp` | 开发工具：生成 `src/res/app.ico`、出图标预览图（仅 Windows） |
@@ -75,6 +77,26 @@ uv tool install cmake && uv tool install ninja
 
 鼠标一动就显示左上角信息（文件名、序号、尺寸、缩放比）和底部工具条（上一张、左转、适应/1:1、右转、下一张、信息、删除），
 2 秒不动自动隐藏。没有编辑、管理类按钮。
+
+## Python 版（不运行 exe、不要管理员）
+
+`Flick.dll` 和 `Flick.exe` 编自同一份 C++ 代码（`src/main.cpp` 和 `src/dllmain.cpp` 都只调用 `src/entry.cpp`），
+`python/flick.pyw` 只用标准库 `ctypes` 把 DLL 加载进 `pythonw.exe`。所以界面、交互、速度都和 exe 一模一样，
+适合不让运行陌生 exe 的电脑。不需要 PySide 或其他 pip 包，Python 3.8+ 即可。
+
+```bat
+:: Flick.dll 和 flick.pyw 放在同一个文件夹
+pythonw flick.pyw 图片.jpg
+python  flick.pyw --register      :: 文件关联，命令为 pythonw -I -S flick.pyw "%1"，只写 HKCU
+python  flick.pyw --unregister
+```
+
+和 exe 版的差别：
+
+- DLL 没有自己的清单，每显示器 DPI v2 和任务栏分组 ID 由 `flick_run` 在建窗口前用 API 设置，效果相同。
+- 启动多一次 Python 解释器：热启动首帧约慢 15 ms（实测 153 ms 对 140 ms），冷启动视磁盘缓存而定。
+- 固定到任务栏会固定成 pythonw，建议用文件关联或快捷方式启动。
+- 若 IT 策略开了 AppLocker 的 **DLL 规则**（少见），未签名 DLL 一样会被拦。
 
 ## Windows 上验收
 

@@ -12,11 +12,11 @@
 namespace kt {
 
 std::string_view resourceText(int id) {
-    HRSRC r = FindResourceW(nullptr, MAKEINTRESOURCEW(id), MAKEINTRESOURCEW(10) /* RT_RCDATA */);
+    HRSRC r = FindResourceW(selfModule(), MAKEINTRESOURCEW(id), MAKEINTRESOURCEW(10) /* RT_RCDATA */);
     if (!r) return {};
-    HGLOBAL g = LoadResource(nullptr, r);
+    HGLOBAL g = LoadResource(selfModule(), r);
     const void* p = g ? LockResource(g) : nullptr;
-    return p ? std::string_view(static_cast<const char*>(p), SizeofResource(nullptr, r)) : std::string_view();
+    return p ? std::string_view(static_cast<const char*>(p), SizeofResource(selfModule(), r)) : std::string_view();
 }
 
 ComPtr<ID2D1SvgDocument> loadSvg(ID2D1DeviceContext5* dc, std::string_view svg, const char* color) {

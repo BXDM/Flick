@@ -29,10 +29,11 @@ int iconIdFor(const std::wstring& ext) {
     return IDI_FT_JPG;
 }
 
-std::wstring exePath() {
+// 本模块路径：Flick.exe，或被 Python 加载时的 Flick.dll（图标资源都在这里）
+std::wstring modulePath() {
     std::wstring p(MAX_PATH, L'\0');
     for (;;) {
-        DWORD n = GetModuleFileNameW(nullptr, p.data(), DWORD(p.size()));
+        DWORD n = GetModuleFileNameW(selfModule(), p.data(), DWORD(p.size()));
         if (n < p.size()) {
             p.resize(n);
             return p;
@@ -64,11 +65,11 @@ std::wstring progIdFor(const wchar_t* ext) { return std::wstring(L"Flick") + ext
 
 }  // namespace
 
-int registerApp(bool quiet) {
+int registerApp(bool quiet, const std::wstring& openCommand) {
     const HKEY cu = HKEY_CURRENT_USER;
     const std::wstring classes = L"Software\\Classes\\";
-    std::wstring exe = exePath();
-    std::wstring command = L"\"" + exe + L"\" \"%1\"";
+    std::wstring exe = modulePath();  // 图标来源
+    std::wstring command = openCommand.empty() ? L"\"" + exe + L"\" \"%1\"" : openCommand;
     bool ok = true;
 
     // "打开方式"里显示的名字和图标
@@ -93,6 +94,10 @@ int registerApp(bool quiet) {
         // 文件图标：Flick 自带的类型图标（负数 = 按资源 ID 取，不受图标在 exe 里的排序影响）
         ok &= setString(cu, pk + L"\\DefaultIcon", nullptr, L"\"" + exe + L"\",-" + std::to_wstring(iconIdFor(ext)));
         ok &= setString(cu, pk + L"\\shell\\open\\command", nullptr, command);
+        // "打开方式"里的名字和图标。不写的话由命令里的 exe 决定——Python 版会显示成 pythonw
+        ok &= setString(cu, pk + L"\\Application", L"ApplicationName", kAppName);
+        ok &= setString(cu, pk + L"\\Application", L"ApplicationIcon", L"\"" + exe + L"\",0");
+        ok &= setString(cu, pk + L"\\shell\\open", L"FriendlyAppName", kAppName);
         ok &= setString(cu, classes + ext + L"\\OpenWithProgids", progId.c_str(), L"");
         ok &= setString(cu, app + L"\\SupportedTypes", ext, L"");
         ok &= setString(cu, std::wstring(kCapabilities) + L"\\FileAssociations", ext, progId);
